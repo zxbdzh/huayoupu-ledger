@@ -2,7 +2,7 @@ name: Android
 
 on:
   push:
-    branches: ['**']
+    branches: ['**', '!diagnostic/redmi-tile-20261201']
   pull_request:
   workflow_dispatch:
 
@@ -160,7 +160,10 @@ jobs:
           }, indent=2) + '\n')
           PY
       - name: Sign trusted master builds
-        if: (github.repository == 'AldenHe/huayoupu-ledger' || github.repository == 'zxbdzh/huayoupu-ledger') && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        # 诊断分支仅手动签名，方便真机覆盖验证，不经过正式发行流程。
+        if: >-
+          ((github.repository == 'AldenHe/huayoupu-ledger' || github.repository == 'zxbdzh/huayoupu-ledger') && github.ref == 'refs/heads/master' && github.event_name != 'pull_request') ||
+          (github.repository == 'zxbdzh/huayoupu-ledger' && github.ref == 'refs/heads/diagnostic/redmi-tile-20261201' && github.event_name == 'workflow_dispatch')
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

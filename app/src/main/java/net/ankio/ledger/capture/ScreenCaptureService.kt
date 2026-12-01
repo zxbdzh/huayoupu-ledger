@@ -13,6 +13,8 @@ import kotlinx.coroutines.*
 import net.ankio.ledger.ocr.RecognitionException
 import net.ankio.ledger.core.*
 import net.ankio.ledger.ledger
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
 
@@ -153,6 +155,53 @@ open class ScreenCaptureService:AccessibilityService() {
             window.isInPictureInPictureMode,android.graphics.Rect().also(window::getBoundsInScreen)) } }
         finally { available.forEach { it.recycle() } }
     }
+    @androidx.annotation.RequiresApi(31)
+    private suspend fun resolveShortcutWindow(expectedWindow: Int, allowed: () -> Boolean): CaptureWindow? {
+        val started = SystemClock.elapsedRealtime()
+        var before: CaptureProbeResult<List<CaptureWindow>>? = null
+        var after: CaptureProbeResult<List<CaptureWindow>>? = null
+        var dismissOutcome = "not_requested"
+        var restored = false
+        try {
+            return resolveShortcutTarget(expectedWindow,
+                dismiss = { withContext(Dispatchers.Main) {
+                    if (!allowed()) {
+                        dismissOutcome = "no_longer_allowed"
+                        false
+                    } else {
+                        dismissOutcome = "calling"
+                        performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE).also {
+                            dismissOutcome = if (it) "returned_true" else "returned_false"
+                        }
+                    }
+                } },
+                read = {
+                    val snapshot = windowSnapshot()
+                    if (before == null) before = snapshot else after = snapshot
+                    snapshot.value
+                }
+            ).also { restored = it != null }
+        } finally {
+            if (ledger.executionLog.active()) {
+                // 复用已有窗口快照，在等待结束后才写日志，避免诊断改动收起时序。
+                fun summarize(snapshot: CaptureProbeResult<List<CaptureWindow>>): JSONObject {
+                    val windows = snapshot.value
+                    val selected = windows?.let(::selectCaptureWindow)
+                    return JSONObject().put("query", snapshot.outcome)
+                        .put("windowCount", windows?.size ?: JSONObject.NULL)
+                        .put("selectedType", selected?.type ?: JSONObject.NULL)
+                        .put("originalWindowSelected", selected?.id == expectedWindow)
+                        .put("windowTypes", JSONArray(windows.orEmpty().map { it.type }.distinct().sorted()))
+                }
+                ledger.executionLog.event("ocr", "tile_window", if (restored) "restored" else "not_restored",
+                    JSONObject().put("dismiss", dismissOutcome)
+                        .put("elapsedMs", SystemClock.elapsedRealtime() - started)
+                        .put("before", before?.let(::summarize) ?: JSONObject.NULL)
+                        .put("after", after?.let(::summarize) ?: JSONObject.NULL))
+            }
+        }
+    }
+
     private suspend fun foregroundPackage(trace:(String)->Unit):String? {
         val snapshot=windowSnapshot(700)
         val metadata=snapshot.value
@@ -306,11 +355,7 @@ open class ScreenCaptureService:AccessibilityService() {
                 val shortcutTarget=if(shortcut) {
                     if(Build.VERSION.SDK_INT<31)throw RecognitionException("当前系统不支持从控制中心识别，请使用摇一摇或导入截图")
                     if(expectedWindow==null)throw RecognitionException("请先收起控制中心，在账单详情页重新打开后重试")
-                    resolveShortcutTarget(expectedWindow,
-                        dismiss={ withContext(Dispatchers.Main) {
-                            allowed() && performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
-                        } },
-                        read={ windowSnapshot().value })
+                    resolveShortcutWindow(expectedWindow, ::allowed)
                         ?:throw RecognitionException("控制中心未完全收起或页面已切换，请在账单详情页重试")
                 } else null
                 val pkg=if(automatic)page!!.packageName else if(shortcut) {

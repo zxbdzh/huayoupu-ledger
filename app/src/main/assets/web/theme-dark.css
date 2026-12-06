@@ -921,6 +921,11 @@ html[data-theme="dark"] .category-icon{background:linear-gradient(120deg,#2fa98c
 html[data-theme="dark"] .assistant-entry{background:#1c7d64;color:#f4fbf8}
 /* 视觉模型保存按钮：自动提亮后整块偏亮，深色下压深一档并保留白字。 */
 html[data-theme="dark"] #vision-ai .vision-ai-actions #vision-ai-save{background:#1f8069;border-color:#1f8069;color:#f2fffa}
+/* 首页余额卡片必须随内容变高：自动推导把 .summary 的固定高度一并带了过来，
+   特异性高于 monthly-budget.css 的 .balance{height:auto}，深色下会把月限额一行裁掉。 */
+html[data-theme="dark"] .summary.balance{height:auto;min-height:0;padding:14px 18px 10px}
+/* 深色下额度进度条的轨道要能看见，否则只剩一截绿色填充像浮在卡片上。 */
+html[data-theme="dark"] .budget-meter{background:rgba(255,255,255,.14)}
 /* 微信/支付宝品牌图标用深一档的品牌色，保留识别度，避免深色页面上的高亮色块。 */
 html[data-theme="dark"] #settings .payment-logo.wechat{background:#1a6b3a}
 html[data-theme="dark"] #settings .payment-logo.payment-alipay{background:#1f4f7d;color:#f2f7fc}

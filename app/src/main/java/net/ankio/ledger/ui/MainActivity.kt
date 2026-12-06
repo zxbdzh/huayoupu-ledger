@@ -54,6 +54,8 @@ class MainActivity : Activity() {
     private var csvExportContext:PreparedCsvExport?=null
     @Volatile private var savedPageState: String? = null
     @Volatile private var previewBytes: ByteArray? = null
+    /** 运行中收到的系统深浅色；null 表示还没收到过配置变更，按当前资源读取。 */
+    @Volatile private var systemDarkState: Boolean? = null
     private val localOrigin = "https://appassets.androidplatform.net"
 
     override fun attachBaseContext(newBase: Context) {
@@ -274,6 +276,22 @@ class MainActivity : Activity() {
     fun rememberPage(json: String) { savedPageState = json }
     internal fun dispatch(event: String, json: String) {
         if (ready && !isDestroyed) webView.evaluateJavascript("window.LedgerUI&&window.LedgerUI.event(${JSONObject.quote(event)},$json)", null)
+    }
+
+    /** 系统是否处于深色；WebView 的媒体查询读不到这个状态，页面走桥接获取。 */
+    internal fun isSystemDark(): Boolean = systemDarkState ?: (
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
+
+    /**
+     * 系统深浅色变化时不重建页面：只更新缓存并通知页面重算主题，避免整页刷新和滚动位置丢失。
+     * 不能直接读 resources：attachBaseContext 用的是派生配置，运行中不会随系统更新。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        systemDarkState =
+            (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        if (ready && !isDestroyed) webView.evaluateJavascript(
+            "window.Theme&&window.Theme.systemChanged&&window.Theme.systemChanged()", null)
     }
 
     /** 页面主题切换时同步原生底色与系统栏图标，避免深色页面配亮色状态栏。 */

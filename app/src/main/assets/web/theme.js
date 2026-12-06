@@ -4,7 +4,16 @@ window.Theme = (() => {
   const media = window.matchMedia('(prefers-color-scheme: dark)');
   const labels = { light: '浅色', dark: '深色', system: '跟随系统' };
   let mode = 'system';
-  const resolved = () => (mode === 'system' ? (media.matches ? 'dark' : 'light') : mode);
+  // WebView 的 prefers-color-scheme 跟随应用主题而不是系统设置，靠它判断「跟随系统」会一直拿到浅色；
+  // 原生桥直接读系统夜间模式，作为首选来源。
+  function systemDark() {
+    try {
+      const value = window.LedgerNative?.systemDark?.();
+      if (typeof value === 'boolean') return value;
+    } catch (_) {}
+    return media.matches;
+  }
+  const resolved = () => (mode === 'system' ? (systemDark() ? 'dark' : 'light') : mode);
   function syncNative() {
     // 通知原生同步 WebView 背景与系统栏图标明暗；浏览器预览时没有桥接，忽略。
     try { window.LedgerNative?.applyTheme?.(resolved() === 'dark'); } catch (_) {}
@@ -45,5 +54,7 @@ window.Theme = (() => {
   }
   media.addEventListener?.('change', () => { if (mode === 'system') apply(); });
   load();
-  return { choose };
+  // 系统切换深浅色时由原生调用；只有「跟随系统」需要响应。
+  function systemChanged() { if (mode === 'system') apply(); }
+  return { choose, systemChanged };
 })();

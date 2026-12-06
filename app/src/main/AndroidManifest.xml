@@ -17,7 +17,7 @@
         <!-- singleTask：从分享面板进来时复用栈里已有的实例。
              若用 singleTop，花有谱在后台时会新建一个实例，旧实例的 collector 会先把识别结果消费掉，
              新实例便一直停在「识别中」。 -->
-        <activity android:name=".ui.MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize">
+        <activity android:name=".ui.MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize" android:configChanges="uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

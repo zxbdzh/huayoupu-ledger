@@ -40,6 +40,13 @@ class LedgerWebBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun applyTheme(dark: Boolean) = onMain { activity.applyWebTheme(dark) }
 
+    /**
+     * WebView 的 prefers-color-scheme 只反映应用主题，读不到系统深色；
+     * 「跟随系统」由页面通过这里取真实的系统夜间模式。
+     */
+    @JavascriptInterface
+    fun systemDark(): Boolean = activity.isSystemDark()
+
     @JavascriptInterface
     fun setMonthlyBudget(amount: String): String = try {
         val cents = if (amount.isEmpty()) 0L else Money.parseCents(amount)

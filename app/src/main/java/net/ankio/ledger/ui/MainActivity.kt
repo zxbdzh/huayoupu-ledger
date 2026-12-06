@@ -280,6 +280,8 @@ class MainActivity : Activity() {
     internal fun applyWebTheme(dark: Boolean) {
         // 原生日期/时间/月选择器跟随 Activity 主题，页面切深色时一并切换。
         setTheme(if (dark) R.style.NativeControlsTheme_Dark else R.style.NativeControlsTheme)
+        // 原生弹层（关于、许可、确认框）复用同一套判定，避免深色页面弹出白底卡片。
+        MintDialog.dark = dark
         val background = Color.rgb(if (dark) 15 else 248, if (dark) 17 else 250, if (dark) 21 else 252)
         pageHost.setBackgroundColor(background)
         webView.setBackgroundColor(background)
@@ -780,18 +782,41 @@ class MainActivity : Activity() {
         sheet.showEmbedded(this,null,pageTag="licenses-page")
     }
     private fun showOfflineNotices(fonts:Boolean,projectLicense:Boolean=false) {
+        val dark=MintDialog.dark
         val sheet=MintDialog(this,if(projectLicense)"项目开源协议 · GPL-3.0" else if(fonts)"字体与图标声明" else "第三方依赖声明")
+        // 许可正文是本地静态文件，本身没有主题；深色时统一套一层深色样式再载入。
+        val noticesCss=":root{color-scheme:dark}body{background:#191d24;color:#e7edf4;font:16px sans-serif;line-height:1.65;padding:16px;overflow-wrap:anywhere;word-break:break-word}"+
+            "a{color:#4fd1ad}h1,h2{color:#f2f6fa}strong{color:#f2f6fa}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font:13px/1.5 monospace;color:#c9d4e0}"
+        val viewport="<meta name='viewport' content='width=device-width,initial-scale=1'>"
         val viewer=WebView(this).apply {
             settings.javaScriptEnabled=false
             settings.allowContentAccess=false
             settings.blockNetworkLoads=true
+            if(dark)setBackgroundColor(Color.rgb(25,29,36))
             webViewClient=object:WebViewClient() {
                 override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest):Boolean =
                     !Regex("file:///android_asset/licenses/[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:html|txt)").matches(request.url.toString())
             }
-            if(fonts)loadDataWithBaseURL(null,"<meta name='viewport' content='width=device-width,initial-scale=1'><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+
-                assets.open("web/vendor/LICENSE.txt").bufferedReader().use { it.readText() }.htmlEncode()+"</pre>","text/html","utf-8",null)
-            else loadUrl("file:///android_asset/licenses/${if(projectLicense)"project-GPL-3.0.txt" else "index.html"}")
+            if(fonts) {
+                val text=assets.open("web/vendor/LICENSE.txt").bufferedReader().use { it.readText() }.htmlEncode()
+                loadDataWithBaseURL(null,viewport+"<style>pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}${if(dark)noticesCss else ""}</style><pre>$text</pre>","text/html","utf-8",null)
+            } else if(dark) {
+                var html=assets.open("licenses/${if(projectLicense)"project-GPL-3.0.txt" else "index.html"}").bufferedReader().use { it.readText() }
+                if(projectLicense) html=viewport+"<style>$noticesCss</style><pre>${html.htmlEncode()}</pre>"
+                else {
+                    // 依赖页自带一段浅色样式，整体替换；不能把 style 前置到 doctype 之前，否则会退回怪异模式。
+                    html=html.replace(Regex("<style>.*?</style>",RegexOption.DOT_MATCHES_ALL),"<style>$noticesCss</style>")
+                    // 依赖页里指向许可全文的链接改成页内定位，避免跳到没有样式的纯文本页。
+                    val linked=Regex("<a href=\"([^\"]+\\.txt)\">")
+                    val target=linked.find(html)?.groupValues?.get(1)
+                    html=html.replace(linked,"<a href=\"#license-text\">")
+                    if(target!=null&&html.contains("</html>")) {
+                        val body=assets.open("licenses/$target").bufferedReader().use { it.readText() }.htmlEncode()
+                        html=html.replace("</html>","<h2 id=\"license-text\">依赖许可全文</h2><pre>$body</pre></html>")
+                    }
+                }
+                loadDataWithBaseURL(null,html,"text/html","utf-8",null)
+            } else loadUrl("file:///android_asset/licenses/${if(projectLicense)"project-GPL-3.0.txt" else "index.html"}")
         }
         sheet.content.addView(viewer,android.widget.LinearLayout.LayoutParams(-1,(resources.displayMetrics.heightPixels*.55f).toInt()))
         var returning=false

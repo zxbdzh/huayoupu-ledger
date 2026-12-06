@@ -34,7 +34,7 @@ class MintDialog(val context: Context, title: String, subtitle: String = "") {
         }
     }.apply {
         orientation = LinearLayout.VERTICAL
-        background = shape(Color.WHITE, 26)
+        background = shape(surface(), 26)
         setPadding(0,dp(12),0,0)
     }
     init {
@@ -73,7 +73,7 @@ class MintDialog(val context: Context, title: String, subtitle: String = "") {
     fun showEmbedded(activity:MainActivity,origin:RectF?,originRadius:Float?=null,pageTag:String="embedded-panel-page") {
         (root.parent as? android.view.ViewGroup)?.removeView(root)
         root.tag=pageTag
-        root.addView(View(context).apply { background=shape(Color.rgb(196,217,206),2);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO },0,LinearLayout.LayoutParams(dp(30),dp(4)).apply { gravity=Gravity.CENTER_HORIZONTAL;bottomMargin=dp(8) })
+        root.addView(View(context).apply { background=shape(handler(),2);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO },0,LinearLayout.LayoutParams(dp(30),dp(4)).apply { gravity=Gravity.CENTER_HORIZONTAL;bottomMargin=dp(8) })
         (root.background as GradientDrawable).cornerRadii=floatArrayOf(dp(30).toFloat(),dp(30).toFloat(),dp(30).toFloat(),dp(30).toFloat(),0f,0f,0f,0f)
         root.setOnApplyWindowInsetsListener(null)
         embedded=EmbeddedModelPage(activity,root,origin,originRadius) { embedded=null;embeddedDismiss?.invoke() }
@@ -85,7 +85,9 @@ class MintDialog(val context: Context, title: String, subtitle: String = "") {
         setColor(color); cornerRadius = dp(radius).toFloat(); border?.let { setStroke(dp(1),it) }
     }
     fun text(value: String, size: Int = 14, color: Int = INK, bold: Boolean = false) = TextView(context).apply {
-        text = value; textSize = size.toFloat(); setTextColor(color)
+        // 调用方常直接传 INK/MUTED 常量，深色时在这里统一换算，避免遗漏。
+        val resolved = when (color) { INK -> ink(); MUTED -> muted(); GREEN -> accent(); else -> color }
+        text = value; textSize = size.toFloat(); setTextColor(resolved)
         if (bold) setTypeface(typeface,Typeface.BOLD)
         setLineSpacing(dp(3).toFloat(),1f)
     }
@@ -102,8 +104,8 @@ class MintDialog(val context: Context, title: String, subtitle: String = "") {
     }
     fun button(value: String, primary: Boolean = false) = Button(context).apply {
         text = value; textSize = 14f; isAllCaps = false; minHeight = dp(48); minimumHeight = dp(48)
-        setPadding(dp(12),dp(8),dp(12),dp(8)); setTextColor(if(primary)Color.WHITE else GREEN)
-        background = RippleDrawable(ColorStateList.valueOf(0x25308060),shape(if(primary)GREEN else PALE,if(primary)20 else 12),shape(Color.WHITE,if(primary)20 else 12))
+        setPadding(dp(12),dp(8),dp(12),dp(8)); setTextColor(if(primary)Color.WHITE else accent())
+        background = RippleDrawable(ColorStateList.valueOf(0x25308060),shape(if(primary)primary() else pale(),if(primary)20 else 12),shape(surface(),if(primary)20 else 12))
         backgroundTintList = null
         stateListAnimator = null
     }
@@ -124,12 +126,28 @@ class MintDialog(val context: Context, title: String, subtitle: String = "") {
             }
         }
     }
+    private fun ink() = if (dark) INK_DARK else INK
+    private fun muted() = if (dark) MUTED_DARK else MUTED
+    private fun surface() = if (dark) SURFACE_DARK else Color.WHITE
+    private fun pale() = if (dark) PALE_DARK else PALE
+    private fun accent() = if (dark) GREEN_DARK else GREEN
+    private fun primary() = if (dark) PRIMARY_DARK else GREEN
+    private fun handler() = if (dark) HANDLE_DARK else Color.rgb(196,217,206)
     companion object {
+        /** 由 MainActivity 在页面主题切换时同步，原生弹层据此换深色。 */
+        @Volatile var dark: Boolean = false
         val GREEN = Color.rgb(39,158,128)
         val PALE = Color.rgb(227,243,239)
         val INK = Color.rgb(16,20,33)
         val MUTED = Color.rgb(105,118,139)
         val LINE = Color.rgb(224,230,236)
+        private val GREEN_DARK = Color.rgb(143,227,205)
+        private val PRIMARY_DARK = Color.rgb(31,143,116)
+        private val PALE_DARK = Color.rgb(36,43,52)
+        private val SURFACE_DARK = Color.rgb(25,29,36)
+        private val INK_DARK = Color.rgb(231,237,244)
+        private val MUTED_DARK = Color.rgb(154,167,182)
+        private val HANDLE_DARK = Color.rgb(59,66,76)
         fun confirm(context: Context, title: String, message: String, positive: String, onConfirm: () -> Unit) {
             val sheet = MintDialog(context,title)
             sheet.content.addView(sheet.text(message,14,MUTED))

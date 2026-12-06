@@ -1,0 +1,35 @@
+<resources>
+    <!-- 深色外观下原生日期/时间/月选择器使用的配色，跟随页面主题切换。 -->
+    <color name="native_control_surface_dark">#191D24</color>
+    <color name="native_control_ink_dark">#E8EDF4</color>
+    <color name="native_control_secondary_dark">#9AA7B6</color>
+    <color name="native_control_accent_dark">#4FD1AD</color>
+    <style name="NativeControlsTheme.Dark" parent="AppTheme">
+        <item name="android:colorAccent">@color/native_control_accent_dark</item>
+        <item name="android:colorControlActivated">@color/native_control_accent_dark</item>
+        <item name="android:alertDialogTheme">@style/NativeControlsDialog.Dark</item>
+        <item name="android:datePickerDialogTheme">@style/NativeControlsDialog.Dark</item>
+        <item name="android:timePickerDialogTheme">@style/NativeControlsDialog.Dark</item>
+    </style>
+    <style name="NativeControlsDialog.Dark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:datePickerStyle">@style/NativeControlsDatePicker.Dark</item>
+        <item name="android:colorAccent">@color/native_control_accent_dark</item>
+        <item name="android:colorControlActivated">@color/native_control_accent_dark</item>
+        <item name="android:colorBackground">@color/native_control_surface_dark</item>
+        <item name="android:textColorPrimary">@color/native_control_ink_dark</item>
+        <item name="android:textColorSecondary">@color/native_control_secondary_dark</item>
+        <item name="android:windowBackground">@drawable/native_control_dialog_dark</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/NativeControlsButton.Dark</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/NativeControlsButton.Dark</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/NativeControlsButton.Dark</item>
+    </style>
+    <style name="NativeControlsDatePicker.Dark" parent="android:style/Widget.Material.DatePicker">
+        <item name="android:datePickerMode">spinner</item>
+        <item name="android:calendarViewShown">false</item>
+    </style>
+    <style name="NativeControlsButton.Dark" parent="android:style/Widget.Material.Button.Borderless">
+        <item name="android:textColor">@color/native_control_ink_dark</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
+    </style>
+</resources>

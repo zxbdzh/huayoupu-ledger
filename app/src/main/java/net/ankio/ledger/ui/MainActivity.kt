@@ -278,7 +278,9 @@ class MainActivity : Activity() {
 
     /** 页面主题切换时同步原生底色与系统栏图标，避免深色页面配亮色状态栏。 */
     internal fun applyWebTheme(dark: Boolean) {
-        val background = Color.rgb(if (dark) 18 else 248, if (dark) 22 else 250, if (dark) 28 else 252)
+        // 原生日期/时间/月选择器跟随 Activity 主题，页面切深色时一并切换。
+        setTheme(if (dark) R.style.NativeControlsTheme_Dark else R.style.NativeControlsTheme)
+        val background = Color.rgb(if (dark) 15 else 248, if (dark) 17 else 250, if (dark) 21 else 252)
         pageHost.setBackgroundColor(background)
         webView.setBackgroundColor(background)
         val appearance = if (dark) 0 else

@@ -36,6 +36,10 @@ class LedgerWebBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun snapshot(): String = buildSnapshot().toString()
 
+    /** 页面在 head 中就会调用，尽早把原生底色切到深色，避免启动闪白。 */
+    @JavascriptInterface
+    fun applyTheme(dark: Boolean) = onMain { activity.applyWebTheme(dark) }
+
     @JavascriptInterface
     fun setMonthlyBudget(amount: String): String = try {
         val cents = if (amount.isEmpty()) 0L else Money.parseCents(amount)

@@ -4,6 +4,7 @@
   <meta content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" http-equiv="Content-Security-Policy"/>
   <meta charset="utf-8"/>
   <meta content="width=device-width, initial-scale=1" name="viewport"/>
+  <script src="theme.js"></script>
   <title>
    花有谱
   </title>
@@ -22,6 +23,7 @@
   <link href="account-experience.css" rel="stylesheet"/>
   <link href="amount-calculator.css" rel="stylesheet"/>
   <link href="record-experience.css" rel="stylesheet"/>
+  <link href="theme-dark.css" rel="stylesheet"/>
  </head>
  <body class="native-app">
   <main class="workspace">
@@ -340,6 +342,7 @@
      </button>
     </section>
     <section class="card account-preferences" aria-label="账户与偏好">
+     <button id="theme-entry" type="button" onclick="Theme.choose()"><i aria-hidden="true" class="fa-solid fa-circle-half-stroke"></i><b>外观</b><span id="theme-entry-state" class="entry-state">跟随系统</span><span class="chevron">›</span></button>
      <button id="bill-report-entry" type="button" onclick="BillReportUI.open()"><i aria-hidden="true" class="fa-solid fa-receipt"></i><b>账单汇总</b><span class="chevron">›</span></button>
      <button id="category-management-entry" type="button"><i aria-hidden="true" class="fa-solid fa-tags"></i><b>分类管理</b><span class="chevron">›</span></button>
      <button id="vision-ai-entry" type="button"><i aria-hidden="true" class="fa-solid fa-wand-magic-sparkles"></i><b>AI</b><span id="vision-ai-entry-state" class="entry-state">未开启</span><span class="chevron">›</span></button>

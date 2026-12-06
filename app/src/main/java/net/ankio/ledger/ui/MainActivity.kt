@@ -275,6 +275,17 @@ class MainActivity : Activity() {
     internal fun dispatch(event: String, json: String) {
         if (ready && !isDestroyed) webView.evaluateJavascript("window.LedgerUI&&window.LedgerUI.event(${JSONObject.quote(event)},$json)", null)
     }
+
+    /** 页面主题切换时同步原生底色与系统栏图标，避免深色页面配亮色状态栏。 */
+    internal fun applyWebTheme(dark: Boolean) {
+        val background = Color.rgb(if (dark) 18 else 248, if (dark) 22 else 250, if (dark) 28 else 252)
+        pageHost.setBackgroundColor(background)
+        webView.setBackgroundColor(background)
+        val appearance = if (dark) 0 else
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(appearance,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+    }
     internal fun showSetup(state:JSONObject) { if(ready)dispatch("permissionSetup",state.toString()) }
     internal fun setupRequestPermission(channel:ChannelSettings.Channel) { requestChannelPermission(channel);pendingChannel=null }
     internal fun setupEnableChannel(channel:ChannelSettings.Channel) { enableChannel(channel) }

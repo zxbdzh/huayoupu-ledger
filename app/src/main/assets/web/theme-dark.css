@@ -877,5 +877,17 @@ html[data-theme="dark"] .reference-record button:focus-visible{outline:2px solid
 html[data-theme="dark"] #record-more #record-supplement{display:block;margin:0;color:#cfd8d4;font-size:13px}
 
 /* 手工修正：自动推导后仍需要收紧的对比度。 */
+html[data-theme="dark"] body{background:#0f1318}
 html[data-theme="dark"] #assets .asset-card{box-shadow:none}
 html[data-theme="dark"] .round-add{background:linear-gradient(135deg,#2fa98c,#12735c);color:#f2fffa}
+/* 原生日期/月份/时间选择器跟随深色，避免在深色页面上弹出亮色弹窗。 */
+html[data-theme="dark"] .reference-account-form input,
+html[data-theme="dark"] .reference-account-form select,
+html[data-theme="dark"] .transfer-form input,
+html[data-theme="dark"] .transfer-form select,
+html[data-theme="dark"] #manual-time,
+html[data-theme="dark"] .report-date-endpoint input,
+html[data-theme="dark"] .native-picker-sheet .month-input,
+html[data-theme="dark"] #account-kind,
+html[data-theme="dark"] #account-bank,
+html[data-theme="dark"] #account-type{color-scheme:dark}

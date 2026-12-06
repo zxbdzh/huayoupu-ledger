@@ -924,6 +924,11 @@ html[data-theme="dark"] .entry-tabs .chosen,
 html[data-theme="dark"] .standard-source,
 html[data-theme="dark"] .circle,
 html[data-theme="dark"] .category-icon{background:linear-gradient(120deg,#2fa98c,#1f8f74);color:#f2fffa}
+/* 记录详情的「保存修改」是主操作：自动推导把浅薄荷底压成了深灰，深色下恢复品牌绿。 */
+html[data-theme="dark"] .reference-record .actions .primary{background:linear-gradient(120deg,#2fa98c,#1f8f74);color:#f2fffa;box-shadow:none}
+/* 云端备份/导出/账单汇总的分组用原生 fieldset：默认浅灰描边在深色下会变成亮框。
+   只收这三个：导出格式和图标选择器在浅色里明确 border:0，不能给它们加回来。 */
+html[data-theme="dark"] .cloud-type,html[data-theme="dark"] .export-mode,html[data-theme="dark"] .report-dates{border:1px solid rgba(255,255,255,.12)}
 /* 统计页「账本助手」按钮：白字压在亮薄荷绿上不够清晰，深色下压深一档。 */
 html[data-theme="dark"] .assistant-entry{background:#1c7d64;color:#f4fbf8}
 /* 视觉模型保存按钮：自动提亮后整块偏亮，深色下压深一档并保留白字。 */

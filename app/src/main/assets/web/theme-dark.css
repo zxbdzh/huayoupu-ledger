@@ -883,6 +883,13 @@ html[data-theme="dark"] body{background:#0f1115}
 html[data-theme="dark"] .app{background:#11141a}
 html[data-theme="dark"] .app.entry-mode{background:#11141a}
 html[data-theme="dark"] .card{background:#191d24;box-shadow:none}
+/* 流水行要和卡片同色：自动推导把行背景定成 #1b1b1b，卡片是 #191d24，
+   .transactions 的左右 14px 内边距会把这点色差露成两条竖边。 */
+html[data-theme="dark"] .swipe-row{background:#191d24}
+html[data-theme="dark"] .swipe-row>.entry{background:#191d24}
+/* .entry-amount 同时用于记账输入框和流水行金额：自动推导把输入框的圆角底色
+   也套到了列表金额上，深色下会在行里露出一块色差；列表金额只保留文字。 */
+html[data-theme="dark"] .transaction .entry-amount{background:none;border-radius:0;padding:0}
 /* 底栏必须是不透明实色：原来的白色半透明渐变 + backdrop-filter 在深色下会变成白条。 */
 html[data-theme="dark"] .bottom-nav{background:#171b21;backdrop-filter:none;-webkit-backdrop-filter:none;border-top:1px solid rgba(255,255,255,.06);box-shadow:0 -8px 24px rgba(0,0,0,.4)}
 /* 关闭态开关轨道要能看见：比卡片表面亮一阶，并配浅色滑块（滑块是 :after 伪元素）。 */

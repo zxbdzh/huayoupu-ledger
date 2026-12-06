@@ -296,7 +296,7 @@ document.querySelector('#import .pending').textContent=draft.recognitionTaskId?(
  document.querySelectorAll('.dots span').forEach((e,i)=>e.classList.toggle('active',working?i===0:i===1));scanner.classList.toggle('working',working);
  const refundPending=!!draft.refund&&!posted;
  document.querySelector('#import-form .primary').disabled=working;document.querySelector('#import-form .primary').hidden=refundPending;document.querySelector('#import-form .primary').textContent=working?'识别中，请稍候':posted?'保存修改':'确认记账';document.querySelectorAll('#merchant,#amount,#note,#category,#time-label').forEach(e=>e.disabled=working);
- $('amount').readOnly=!!draft.refund;$('amount').min=posted&&draft.refund?'0':'0.01';$('merchant').readOnly=!!draft.refund;$('time-label').disabled=working||!!draft.refund;
+ $('amount').readOnly=!!draft.refund;$('amount-calc').disabled=working||!!draft.refund;$('amount').min=posted&&draft.refund?'0':'0.01';$('merchant').readOnly=!!draft.refund;$('time-label').disabled=working||!!draft.refund;
  $('category').setAttribute('aria-label',draft.refund?'修改分类':'修改分类与收支方向');
  $('refund-match').hidden=!refundPending||!(draft.refundCandidateCount>0);$('refund-match').disabled=working;
  $('refund-summary').hidden=!draft.refund;
@@ -412,6 +412,18 @@ $('category').onclick=()=>openCategorySheet();
 $('direction').onclick=()=>{if(draft?.refund)return;const income=$('direction').dataset.value!=='INCOME';$('direction').dataset.value=income?'INCOME':'EXPENSE';$('direction').textContent=income?'收入':'支出';updateAmountSign();remember()};
 $('time-label').onclick=()=>{showSheet('修改交易时间',`<input id="time-picker" class="month-input" type="datetime-local" value="${$('occurred-at').value}"/><div class="sheet-actions"><button onclick="closeSheet()">取消</button><button class="primary" id="time-apply">确定</button></div>`);$('sheet').classList.add('native-picker-sheet');$('time-apply').onclick=()=>{const value=$('time-picker').value;if(value&&$('time-picker').checkValidity()){$('occurred-at').value=value;updateTimeChip();closeSheet();remember()}}};
 $('import-form').onsubmit=e=>{e.preventDefault();submitDraft()};$('import-form').oninput=remember;
+$('amount-calc').onclick=openAmountCalculator;
+// 账单详情金额行：用计算器面板算完后回填，避免用户在系统键盘上心算。
+function openAmountCalculator(){
+ const current=$('amount').value;
+ let expression=/^\d+(\.\d{1,2})?$/.test(current)?current:'';
+ showSheet('计算金额',`<div class="amount-calculator"><div class="calc-display"><span id="calc-expression"></span><small id="calc-result"></small></div><div class="calc-keys"><button type="button" data-calc="7">7</button><button type="button" data-calc="8">8</button><button type="button" data-calc="9">9</button><button type="button" data-calc="/">÷</button><button type="button" data-calc="4">4</button><button type="button" data-calc="5">5</button><button type="button" data-calc="6">6</button><button type="button" data-calc="*">×</button><button type="button" data-calc="1">1</button><button type="button" data-calc="2">2</button><button type="button" data-calc="3">3</button><button type="button" data-calc="-">−</button><button type="button" data-calc="0">0</button><button type="button" data-calc=".">.</button><button type="button" data-calc="backspace" aria-label="删除一位"><i class="fa-solid fa-delete-left" aria-hidden="true"></i></button><button type="button" data-calc="+">+</button><button type="button" data-calc="clear" class="calc-wide">清除</button><button type="button" data-calc="equals" class="calc-wide">=</button></div><div class="sheet-actions"><button type="button" onclick="closeSheet()">取消</button><button class="primary" id="calc-apply" type="button">填入金额</button></div></div>`);
+ const display=$('calc-expression'),result=$('calc-result');
+ const render=()=>{display.textContent=expression||'0';const value=AmountExpression.evaluate(expression);result.textContent=/[+\-*/]/.test(expression)&&value!=null?`= ¥ ${value.toFixed(2)}`:''};
+ document.querySelectorAll('.calc-keys [data-calc]').forEach(button=>{button.onclick=()=>{const key=button.dataset.calc;if(key==='clear')expression='';else if(key==='equals'){const value=AmountExpression.evaluate(expression);if(value==null){notify('算式无法计算');return}expression=String(value)}else expression=AmountExpression.append(expression,key);render()}});
+ $('calc-apply').onclick=()=>{const value=AmountExpression.evaluate(expression);if(value==null){notify('请输入大于零、最多两位小数的金额');return}$('amount').value=String(value);$('amount').dispatchEvent(new Event('input',{bubbles:true}));closeSheet();remember()};
+ render();
+}
 $('refund-match').onclick=chooseRefundTarget;
 function merchantIconExplanation(record){
 const reason=record?.iconDetails?.match(/(?:^|;\s*)reason=(\w+)/)?.[1];
@@ -594,7 +606,7 @@ function closeManual(animate=true){
 $('manual-shade').onclick=()=>closeManual();
 $('manual').querySelector('.back').onclick=()=>manualOpen?closeManual():go('ledger');
 function clearManualAmount(){$('manual-amount').value='';remember()}
-function manualKey(key){const input=$('manual-amount');let value=input.value;if(key==='backspace')value=value.slice(0,-1);else if(key==='.') {if(value.includes('.'))return;value=(value||'0')+'.'}else{const next=value+key;if(next.length>14||next.includes('.')&&next.split('.')[1].length>2)return;value=next.replace(/^0+(?=\d)/,'')}input.value=value;remember()}
+function manualKey(key){const input=$('manual-amount');input.value=AmountExpression.append(input.value,key);remember()}
 
 function drawCategories(){
  // 点一级即可入账，展开仅用于继续细分，不要求额外确认一级。
@@ -633,7 +645,7 @@ function drawCategories(){
 }
 document.querySelectorAll('#manual-type button').forEach(b=>b.onclick=()=>{manualType=b.dataset.type;manualCategory=manualType==='income'?'工作收入':'餐饮';expandedCategory='';drawCategories();remember()});
 $('manual-form').oninput=()=>{$('manual-note-count').textContent=$('manual-note').value.length+'/500';remember()};
-$('manual-form').onsubmit=e=>{e.preventDefault();const amount=$('manual-amount').value;if(!/^\d+(\.\d{1,2})?$/.test(amount)||Number(amount)<=0){notify('请输入大于零、最多两位小数的金额');$('manual-amount').focus();return}if(!native){notify('请在 Android 应用中保存账单');return}const result=JSON.parse(native.save(JSON.stringify({id:0,amount,direction:manualType==='income'?'INCOME':'EXPENSE',merchant:manualCategory,category:manualCategory,...RecordExperience.manualValues(),note:$('manual-note').value,confirmDuplicate:false})));if(!result.ok){notify(result.error||'保存失败');return}month=localMonth(RecordExperience.manualValues().occurredAt);filter=manualType;$('manual-form').reset();refresh();go('ledger');notify('保存成功')};
+$('manual-form').onsubmit=e=>{e.preventDefault();const amount=AmountExpression.evaluate($('manual-amount').value);if(amount==null){notify('请输入大于零、最多两位小数的金额');$('manual-amount').focus();return}if(!native){notify('请在 Android 应用中保存账单');return}const result=JSON.parse(native.save(JSON.stringify({id:0,amount:String(amount),direction:manualType==='income'?'INCOME':'EXPENSE',merchant:manualCategory,category:manualCategory,...RecordExperience.manualValues(),note:$('manual-note').value,confirmDuplicate:false})));if(!result.ok){notify(result.error||'保存失败');return}month=localMonth(RecordExperience.manualValues().occurredAt);filter=manualType;$('manual-form').reset();refresh();go('ledger');notify('保存成功')};
 function openCategoryManager(type='expense',fromManual=false){
  const content=$('sheet-content'),expanded=new Set();
  function draw(restore=''){

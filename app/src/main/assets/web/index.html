@@ -20,6 +20,7 @@
   <link href="ui-pickers.css" rel="stylesheet"/>
   <link href="ui-scroll.css" rel="stylesheet"/>
   <link href="account-experience.css" rel="stylesheet"/>
+  <link href="amount-calculator.css" rel="stylesheet"/>
   <link href="record-experience.css" rel="stylesheet"/>
  </head>
  <body class="native-app">
@@ -225,6 +226,7 @@
         <span id="amount-sign">− ¥</span>
         <input id="amount" min="0.01" placeholder="请输入金额" required="" step="0.01" type="number"/>
        </div>
+       <button aria-label="用计算器修改金额" class="amount-calc" id="amount-calc" type="button"><i aria-hidden="true" class="fa-solid fa-calculator"></i></button>
       </div>
       <div class="record-chips">
        <button aria-label="修改分类与收支方向" id="category" type="button">餐饮</button>
@@ -502,8 +504,8 @@
       <button aria-label="6" class="" onclick="manualKey('6')" type="button">
        6
       </button>
-      <button aria-label="." class="" onclick="manualKey('.')" type="button">
-       .
+      <button aria-label="加" class="entry-operator" onclick="manualKey('+')" type="button">
+       +
       </button>
       <button aria-label="7" class="" onclick="manualKey('7')" type="button">
        7
@@ -514,14 +516,20 @@
       <button aria-label="9" class="" onclick="manualKey('9')" type="button">
        9
       </button>
-      <button aria-label="保存" class="entry-save save-button" type="submit">
-       保存
+      <button aria-label="减" class="entry-operator" onclick="manualKey('-')" type="button">
+       −
       </button>
-      <button aria-label="0" class="entry-zero" onclick="manualKey('0')" type="button">
+      <button aria-label="0" class="" onclick="manualKey('0')" type="button">
        0
       </button>
-      <button aria-label="00" class="entry-zero" onclick="manualKey('00')" type="button">
+      <button aria-label="." class="" onclick="manualKey('.')" type="button">
+       .
+      </button>
+      <button aria-label="00" class="" onclick="manualKey('00')" type="button">
        00
+      </button>
+      <button aria-label="保存" class="entry-save save-button" type="submit">
+       保存
       </button>
      </div>
     </form>
@@ -796,6 +804,7 @@
   <script src="ledger-export.js"></script>
   <script src="ui-scroll.js"></script>
    <script src="account-experience.js"></script>
+   <script src="amount-expression.js"></script>
    <script src="record-experience.js"></script>
    <script src="statistics.js"></script>
    <script src="assistant.js"></script>

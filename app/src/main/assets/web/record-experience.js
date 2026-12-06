@@ -22,7 +22,7 @@ const RecordExperience=(()=>{
   $('manual-time').value=localTime(manual.occurredAt);
   $('manual').classList.toggle('income-entry',manualType==='income');
   document.querySelector('#manual .entry-import').hidden=manualType==='income';
-  document.querySelector('#manual .entry-save').textContent='保存入账';
+  document.querySelector('#manual .entry-save').textContent='保存';
  }
  function setManualAccount(uid){manual.accountUid=uid;manual.accountSpecified=true;manualFields();remember()}
  function manualValues(){return {accountUid:manual.accountUid,occurredAt:manual.occurredAt}}

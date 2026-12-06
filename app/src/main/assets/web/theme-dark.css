@@ -221,6 +221,7 @@ html[data-theme="dark"] .recognition-spinner{width:23px;height:23px;border:2px s
 html[data-theme="dark"] .running{width:100%;padding:0;text-align:left;font-size:10px;margin-top:10px;color:#c2eae1}
 html[data-theme="dark"] .switch{position:relative;padding:0;width:47px;height:29px;margin-top:0;background:#2f3032;box-shadow:none}
 html[data-theme="dark"] .switch[aria-checked=true]{background:#34be9a}
+html[data-theme="dark"] .switch:disabled:after{background:#1f2123}
 html[data-theme="dark"] .shake-runtime{display:flex;align-items:center;justify-content:space-between;width:100%;text-align:left;font-size:11px;color:#c9d5e3;margin-top:10px;padding:2px 7px}
 html[data-theme="dark"] .shake-runtime .chevron{color:#c9d5e4}
 html[data-theme="dark"] .settings-utilities button{font-size:11px;color:#d1d6db;min-height:40px;padding:6px 10px}
@@ -896,6 +897,10 @@ html[data-theme="dark"] .screen-settings .switch[aria-checked="true"]:after{tran
 html[data-theme="dark"] .screen-settings .shake .switch:after{width:23px;height:23px}
 html[data-theme="dark"] .screen-settings .shake .switch[aria-checked="true"]:after{transform:translateX(18px)}
 html[data-theme="dark"] .switch[aria-checked="true"]{background:#2fa98c}
+/* 禁用态开关不要整体半透明：45% 透明度会把轨道和滑块一起压进卡片底，看起来像另一个控件。
+   轨道保持与启用态同色（同一套控件），只把滑块降成灰色表达"当前不可点"。 */
+html[data-theme="dark"] .switch:disabled{opacity:1}
+html[data-theme="dark"] .switch:disabled:not([aria-checked="true"]):after{background:#6b7684}
 html[data-theme="dark"] #sheet,html[data-theme="dark"] #record-panel,html[data-theme="dark"] #manual-panel,html[data-theme="dark"] #detailDialog{background:#191d24}
 /* 深色下「选中」必须比未选中更亮，否则支出/收入这类页签看不出选中态。 */
 html[data-theme="dark"] .direction-choices>.active{background:#22302b;color:#8fe3cd;box-shadow:inset 0 0 0 1px rgba(79,209,173,.35)}

@@ -577,7 +577,10 @@ document.querySelectorAll('i').forEach(i=>i.setAttribute('aria-hidden','true'));
 // The second reference adds dedicated manual entry, statistics and local asset accounts.
 let manualType='expense',manualCategory='餐饮',statsType='expense',assetsHidden=false,statsReimbursement='';
 
-const chartColors=['#48b99c','#87baff','#a6d0ff','#a8e4d6','#c5b9ff','#d9deeb'];
+// 统计图表色板：浅色用柔和马卡龙；深色下必须压暗降饱和，否则亮蓝紫在深底上像荧光色块。
+const CHART_COLORS_LIGHT=['#48b99c','#87baff','#a6d0ff','#a8e4d6','#c5b9ff','#d9deeb'];
+const CHART_COLORS_DARK=['#3f9e86','#5a87c9','#6f9ccf','#5fa892','#8174b8','#8b93a5'];
+let chartColors=CHART_COLORS_LIGHT;
 let expandedCategory='';
 function categoryGroups(type){return categoryTree[type]||[]}
 function categoryLabel(path,direction){

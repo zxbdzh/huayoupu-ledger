@@ -957,3 +957,5 @@ html[data-theme="dark"] .native-picker-sheet .month-input,
 html[data-theme="dark"] #account-kind,
 html[data-theme="dark"] #account-bank,
 html[data-theme="dark"] #account-type{color-scheme:dark}
+/* 原生单选框默认跟随系统蓝，和品牌绿不搭；统一成品牌绿，和导出账单的选择器一致。 */
+html[data-theme="dark"] input[type="radio"]{accent-color:#2fa98c}

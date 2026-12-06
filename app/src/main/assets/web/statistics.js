@@ -259,6 +259,8 @@ function drawStatisticsComparison(summary,range){
 }
 function statisticsMetric(totals,type){return type==='balance'?totals.income-totals.expense:totals[type]}
 function drawStatisticsCategories(summary,range,direction){
+ // 每次渲染按当前主题选色板，切换外观后不必刷新页面重新加载脚本。
+ chartColors=document.documentElement.dataset.theme==='dark'?CHART_COLORS_DARK:CHART_COLORS_LIGHT;
  const ranked=(summary?.categories||[]).filter(row=>row.direction===direction);
  const total=ranked.reduce((sum,row)=>sum+row.amount,0);
  const visible=ranked.length>6?[...ranked.slice(0,5),{name:'其他分类',amount:ranked.slice(5).reduce((sum,row)=>sum+row.amount,0)}]:ranked;

@@ -23,6 +23,8 @@ window.Theme = (() => {
     document.documentElement.dataset.theme = value;
     document.documentElement.style.colorScheme = value;
     syncNative();
+    // 统计图表的扇区颜色是 JS 内联的，切主题不会自动跟随；统计页已渲染时重绘一次。
+    try { if (typeof drawStats === 'function' && document.querySelector('#stats.mobile-active')) drawStats(); } catch (_) {}
   }
   function syncEntry() {
     const entry = document.getElementById('theme-entry-state');

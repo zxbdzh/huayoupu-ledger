@@ -914,6 +914,12 @@ html[data-theme="dark"] .circle,
 html[data-theme="dark"] .category-icon{background:linear-gradient(120deg,#2fa98c,#1f8f74);color:#f2fffa}
 /* 统计页「账本助手」按钮：白字压在亮薄荷绿上不够清晰，深色下压深一档。 */
 html[data-theme="dark"] .assistant-entry{background:#1c7d64;color:#f4fbf8}
+/* 微信/支付宝品牌图标用深一档的品牌色，保留识别度，避免深色页面上的高亮色块。 */
+html[data-theme="dark"] #settings .payment-logo.wechat{background:#1a6b3a}
+html[data-theme="dark"] #settings .payment-logo.payment-alipay{background:#1f4f7d;color:#f2f7fc}
+html[data-theme="dark"] .alipay{background:#1f4f7d;color:#f2f7fc}
+/* 添加账户页的品牌位图压暗一点，避免小方块在深色里发光。 */
+html[data-theme="dark"] .account-app-symbol img{filter:brightness(.78) saturate(.9)}
 html[data-theme="dark"] #assets .asset-card{box-shadow:none}
 html[data-theme="dark"] .round-add{background:linear-gradient(135deg,#2fa98c,#12735c);color:#f2fffa}
 /* 原生日期/月份/时间选择器跟随深色，避免在深色页面上弹出亮色弹窗。 */

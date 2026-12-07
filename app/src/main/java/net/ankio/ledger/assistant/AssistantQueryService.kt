@@ -169,19 +169,34 @@ class AssistantQueryService(
     }
 
     private fun compare(args: JSONObject, previous: JSONObject?, selection: JSONObject?): JSONObject {
-        val f = filters(args, previous, selection)
+        // 普通对比默认也是支出；把默认值写入依据，避免显示金额与打开明细的方向不一致。
+        val parsed = filters(args, previous, selection)
+        val f = parsed.copy(direction = parsed.direction.ifEmpty { "EXPENSE" })
         val metric = args.optString("metric", "amount")
         if (metric !in setOf("amount", "count")) throw IllegalArgumentException("对比指标只能是金额或笔数")
-        if (metric == "amount" && args.optString("baseline") == "recent_three_months" &&
+        val baseline = args.optString("baseline").ifBlank {
+            previous?.takeIf { !args.optBoolean("reset") && PERIOD_KEYS.none(args::has) }
+                ?.optString("baseline").orEmpty()
+        }
+        if (baseline == "recent_three_months" &&
             args.optString("baseFrom").isBlank() && args.optString("baseThrough").isBlank()
         ) {
+            // 不支持笔数月均时明确告知，避免悄悄改成上月同期。
+            if (metric == "count") return status("unsupported")
+                .put("message", "前三个月同期月均暂不支持笔数对比，可以改问和上月同期比。")
             val today = today()
             require(!f.reviewOnly && f.from == today.withDayOfMonth(1) && f.through == today) {
                 "前三个月同期月均仅适用于本月至今的已入账统计"
             }
             return monthlyReport(f.copy(direction = f.direction.ifEmpty { "EXPENSE" }))
         }
-        val base = basePeriod(args, f)
+        // 只调整账户等筛选时保留已确认基期；改本期日期或显式基准时再重新解析。
+        val baseArgs = JSONObject(args.toString())
+        if (!args.optBoolean("reset") && PERIOD_KEYS.none(args::has) && !args.has("baseFrom") && !args.has("baseThrough")) {
+            previous?.optString("baseFrom")?.takeIf(String::isNotBlank)?.let { baseArgs.put("baseFrom", it) }
+            previous?.optString("baseThrough")?.takeIf(String::isNotBlank)?.let { baseArgs.put("baseThrough", it) }
+        }
+        val base = basePeriod(baseArgs, f)
         val current = totals(f)
         val baseTotals = totals(f.copy(from = base.first, through = base.second))
         // 基期没有匹配账单时沿用统计页的提示，不编造比例。
@@ -213,7 +228,12 @@ class AssistantQueryService(
             .put("current", currentValue).put("base", baseValue).put("delta", delta)
             .put("ratio", ratio ?: JSONObject.NULL)
             .put("trend", trend ?: JSONObject.NULL)
-            .put("detail", detailArgs(f))
+            .put("detail", detailArgs(f).apply {
+                getJSONObject("carry").put("baseFrom", base.first.toString()).put("baseThrough", base.second.toString())
+            })
+            .put("baseDetail", detailArgs(f.copy(from = base.first, through = base.second)))
+            .put("currentCount", if (key == "income") current.incomeCount else current.expenseCount)
+            .put("baseCount", if (key == "income") baseTotals.incomeCount else baseTotals.expenseCount)
         return ok(f, card).also { result ->
             if (trend != null) result.put("trend", trend)
         }
@@ -238,9 +258,15 @@ class AssistantQueryService(
         val card = JSONObject().put("kind", "report").put("direction", f.direction)
             .put("from", f.from.toString()).put("through", f.through.toString())
             .put("current", value).put("count", count).put("filters", f.labels())
-            .put("detail", detailArgs(f)).put("calculatedAt", System.currentTimeMillis())
+            .put("detail", detailArgs(f).apply { getJSONObject("carry").put("baseline", "recent_three_months") })
+            .put("calculatedAt", System.currentTimeMillis())
         card.put("basePeriods", JSONArray().apply {
-            months.forEach { put(JSONObject().put("from", it.from.toString()).put("through", it.through.toString())) }
+            months.forEach { range ->
+                val t = totals(range)
+                put(JSONObject().put("from", range.from.toString()).put("through", range.through.toString())
+                    .put("amount", amount(t)).put("count", if (income) t.incomeCount else t.expenseCount)
+                    .put("detail", detailArgs(range)))
+            }
         })
         val rows = JSONArray()
         if (hasHistory) {

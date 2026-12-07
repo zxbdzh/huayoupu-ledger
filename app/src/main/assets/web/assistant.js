@@ -189,13 +189,13 @@ const AssistantScreen = (() => {
     });
     // 澄清候选：点选后按原问句重跑，候选由本地提交，模型不参与选择。
     box.querySelectorAll('[data-choice-value]').forEach((button) => {
-      button.onclick = () => choose(button.dataset.choiceField, button.dataset.choiceValue);
+      button.onclick = () => choose(button.dataset.choiceField, button.dataset.choiceValue, Number(button.dataset.choiceTurn));
     });
     box.querySelectorAll('[data-report-records]').forEach((button) => {
       button.onclick = () => {
-        const { detail, category, count, amount } = JSON.parse(button.dataset.reportRecords);
+        const { detail, category, count, amount, title: evidenceTitle } = JSON.parse(button.dataset.reportRecords);
         const direction = detail.direction;
-        const title = category == null ? '本期相关账单' : `${categoryLabel(category || '其他', direction)}账单`;
+        const title = evidenceTitle || (category == null ? '本期相关账单' : `${categoryLabel(category || '其他', direction)}账单`);
         showStatisticsDetails(title, detail, direction, category, count, amount,
           (beforeAt, beforeId) => bridge.assistantReportRecords(JSON.stringify(detail), category != null, category ?? '', beforeAt, beforeId));
       };
@@ -230,16 +230,18 @@ const AssistantScreen = (() => {
     const notes = [];
     // 已有流式文本时不再显示「正在查询」；卡片先到时换成整理说明的提示。
     if (state === 'running' && !turn.explanation) {
-      notes.push({ text: cards.length ? '已查到，正在整理说明…' : statusText('running') });
+      notes.push({ text: cards.length ? '查到了，正在整理…' : statusText('running') });
     }
-    else if (state === 'interrupted') notes.push({ text: '本轮已停止' });
-    else if (state === 'failed') notes.push({ text: turn.error || '查询失败，可重试', error: true });
-    else if (status && status !== 'ok') notes.push({ text: statusText(status) });
+    else if (state === 'interrupted') notes.push({ text: '已停止查询' });
+    else if (state === 'failed') notes.push({ text: turn.error || '这次没查成，可以重试', error: true });
+    // 已经有具体答复时，别在它前面重复显示一条通用状态。
+    else if (status && status !== 'ok' && !turn.explanation) notes.push({ text: statusText(status) });
     // 澄清卡：候选来自本地查询，用户点一下就把选择带回原问句。
     const choice = turn.choice;
+    const actionable = !busy && state === 'completed' && session?.turns?.at(-1) === turn;
     const choices = choice && Array.isArray(choice.candidates) && choice.candidates.length
-      ? `<div class="asst-choices">${choice.candidates.map((candidate) =>
-          `<button type="button" class="asst-choice" data-choice-field="${escapeHtml(choice.field)}" data-choice-value="${escapeHtml(candidate)}">${escapeHtml(candidate)}</button>`).join('')}</div>`
+      ? `${choice.field === 'advice' ? '<p class="asst-note">想听听怎么调整开销吗？</p>' : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
+          `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${Number(key.slice(key.lastIndexOf(':') + 1))}" data-choice-value="${escapeHtml(candidate)}">${escapeHtml(candidate)}</button>`).join('')}</div>`
       : '';
     const followUps = followUpsFor(turn);
     return `<div class="asst-turn${isNew ? ' is-new' : ''}">
@@ -316,8 +318,8 @@ const AssistantScreen = (() => {
           <span class="asst-trend-bar" aria-hidden="true"><i style="width:${Math.round(Number(row.delta) / peak * 100)}%"></i></span>
         </button>`).join('')}
       </div>` : ''}
-      ${!income && trend === 'higher' && rows.length ? `<p class="asst-report-tip">如果想控制本月支出，可以先看看增加最多的${escapeHtml(label(rows[0].name))}账单。</p>` : ''}
       <button type="button" class="asst-report-open" data-report-records="${jump(null, card.count, card.current)}">查看全部相关账单 <span aria-hidden="true">›</span></button>
+      ${(card.basePeriods || []).filter((period) => period.detail).map((period) => `<button type="button" class="asst-report-open" data-report-records="${escapeHtml(JSON.stringify({ detail: period.detail, category: null, count: period.count, amount: period.amount, title: `${period.from} 至 ${period.through} 对比依据` }))}">核对 ${escapeHtml(period.from.slice(0, 7))} 同期账单 <span aria-hidden="true">›</span></button>`).join('')}
     </section>`;
   }
 
@@ -358,13 +360,16 @@ const AssistantScreen = (() => {
       const tone = delta === 0 ? '' : (income ? delta > 0 : delta < 0) ? ' is-good' : ' is-bad';
       // 趋势折线图标在 12px 下会糊成波浪线，改用实心箭头更清楚。
       const arrow = delta === 0 ? 'fa-minus' : delta > 0 ? 'fa-arrow-up' : 'fa-arrow-down';
+      const unit = card.metric === 'count' ? (value) => `${Number(value)} 笔` : money;
+      const evidence = (label, detail, count, amount) => `<button type="button" class="asst-detail" style="min-height:48px" data-report-records="${escapeHtml(JSON.stringify({ detail, category: null, count, amount, title: label }))}">${label}</button>`;
       body = `<div class="asst-summary">
-        ${stat('本期', money(card.current), `${shortDay(card.from)} ~ ${shortDay(card.through)}`)}
-        ${stat('对比期', money(card.base), `${shortDay(card.baseFrom)} ~ ${shortDay(card.baseThrough)}`)}
+        ${stat('本期', unit(card.current), `${shortDay(card.from)} ~ ${shortDay(card.through)}`)}
+        ${stat('对比期', unit(card.base), `${shortDay(card.baseFrom)} ~ ${shortDay(card.baseThrough)}`)}
         <div class="asst-stat asst-delta${tone}"><span>差额</span>
-          <strong><i class="fa-solid ${arrow}" aria-hidden="true"></i>${money(Math.abs(delta))}</strong>
+          <strong><i class="fa-solid ${arrow}" aria-hidden="true"></i>${unit(Math.abs(delta))}</strong>
           <small>${ratio}</small></div>
-      </div>`;
+      </div>${card.baseDetail ? evidence('查看本期依据', card.detail, card.currentCount, card.metric === 'count' ? undefined : card.current) +
+        evidence('查看对比期依据', card.baseDetail, card.baseCount, card.metric === 'count' ? undefined : card.base) : ''}`;
     } else if (card.kind === 'trend') {
       // 不引图表库：用按最大值归一化的浅条表达走势，空桶也保留一行，看出断档。
       const income = card.direction === 'INCOME';
@@ -390,7 +395,7 @@ const AssistantScreen = (() => {
     }
     return `<div class="asst-card">${head}${body}
       ${hint ? `<p class="asst-hint">${hint}</p>` : ''}
-      <button type="button" class="asst-detail" data-detail="${detail}">在统计中查看明细</button>
+      ${card.baseDetail ? '' : `<button type="button" class="asst-detail" data-detail="${detail}">在统计中查看明细</button>`}
     </div>`;
   }
 
@@ -639,9 +644,9 @@ const AssistantScreen = (() => {
   }
 
   /** 澄清选择：原问句加选定条件重跑，页面按普通一轮继续轮询。 */
-  function choose(field, value) {
+  function choose(field, value, turnIndex) {
     if (busy || !currentId) return;
-    const result = JSON.parse(bridge.assistantChoose(currentId, field, value));
+    const result = JSON.parse(bridge.assistantChoose(currentId, field, value, turnIndex));
     if (result.ok === false) {
       notify(result.error || '选择失败');
       return;

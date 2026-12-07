@@ -72,11 +72,9 @@ class LedgerTool(
     /** 用户在澄清卡上点选的候选条件，优先级高于模型给出的模糊词。 */
     private val selection: JSONObject? = null,
     private val onCard: (JSONObject) -> Unit,
-    /** 每次查询的继承条件；明细不出卡时，追问仍要靠它。 */
-    private val onCarry: (JSONObject) -> Unit = {},
     /** 条件有多个匹配时回传候选，由页面渲染澄清卡。 */
     private val onChoice: (JSONObject) -> Unit = {},
-    private val onResult: (String, JSONObject) -> Unit,
+    private val onResult: (String, JSONObject, Boolean) -> Unit,
     private val requiredMetric: String,
 ) : FunctionTool(name = declaration.name, description = declaration.description ?: "") {
 
@@ -86,7 +84,6 @@ class LedgerTool(
         val result = service.execute(declaration.name, JSONObject(args), previous, selection)
         // 只有统计、排行和对比出卡片；明细和内容类问题用文字回答，避免问「吃了什么」也弹统计卡。
         if (declaration.name != "ledger_list") result.optJSONObject("card")?.let(onCard)
-        result.optJSONObject("card")?.optJSONObject("detail")?.optJSONObject("carry")?.let(onCarry)
         // 歧义候选由本机结果回传，由页面渲染澄清卡。
         if (result.optString("status") == "needs_clarification") {
             onChoice(JSONObject()
@@ -94,15 +91,17 @@ class LedgerTool(
                 .put("term", result.optString("term"))
                 .put("candidates", result.optJSONArray("candidates") ?: org.json.JSONArray()))
         }
-        onResult(declaration.name, result)
         val card = result.optJSONObject("card")
         // 方向只取本机最终生效的筛选条件，再交给出站白名单投影。
         val projectedCard = if (declaration.name == "ledger_summary" && card != null) {
             JSONObject(card.toString()).put("direction", card.optJSONObject("detail")?.optString("direction"))
         } else card
-        return AssistantOutbound.toolPayload(
+        val payload = AssistantOutbound.toolPayload(
             declaration.name, result.getString("status"), projectedCard, result.optString("message"), requiredMetric,
         )
+        // 本机查到结果不代表模型看到了统计值，正文来源要以实际放行的摘要为准。
+        onResult(declaration.name, result, "summary" in payload)
+        return payload
     }
 }
 
@@ -189,15 +188,14 @@ object AssistantTools {
         service: AssistantQueryService,
         previous: JSONObject?,
         onCard: (JSONObject) -> Unit,
-        onCarry: (JSONObject) -> Unit = {},
         selection: JSONObject? = null,
         onChoice: (JSONObject) -> Unit = {},
-        onResult: (String, JSONObject) -> Unit,
+        onResult: (String, JSONObject, Boolean) -> Unit,
         requiredMetric: String,
-    ) = declarations().map { LedgerTool(it, service, previous, selection, onCard, onCarry, onChoice, onResult, requiredMetric) }
+    ) = declarations().map { LedgerTool(it, service, previous, selection, onCard, onChoice, onResult, requiredMetric) }
 }
 
-/** 模型只解析查账意图，结论和明细由本机生成。 */
+/** 模型根据允许发送的统计摘要写正文，明细和查询依据由本机生成。 */
 object AssistantPrompt {
     const val INSTRUCTION = """
         你是花有谱记账应用的查账助手，只能调用只读工具，不能新增、修改或删除账单。
@@ -212,7 +210,8 @@ object AssistantPrompt {
         只问花费金额时，向 ledger_summary 传 direction=expense、metric=amount；只问笔数时用 metric=count。不为解释补查逐笔或无关方向。
         问句中的 [[private_…]] 是手机生成的遮盖标记。它用于筛选时，把对应标记原样放入工具参数；回答需要引用时也原样保留，不猜测或拆分标记。
         一次可调用多个必要工具。查询成功后根据 summary 的真实数字直接用简短中文回答，不重复查同一结果。金额单位为分，回答换算为元；metric=count 时用笔数，ratio=0.25 表示 25%。compare 未指定方向时为支出；report 的 base 是前三个月同期月均，缺少 base 时历史不足，不能判断增减。
-        分组行没有名称，不要猜测商户或分类。没有统计值、逐笔明细、未匹配或需要澄清时，不编造答案，交给手机处理。
+        有统计摘要就直接写完整回答，使用摘要中本机算好的差额和趋势，不自行补算或推测消费动机。只陈述统计事实，不向用户给出个人化消费建议，建议同意由手机单独处理。
+        分组行没有名称，不要猜测商户或分类；名称以手机查询卡为准。没有统计值、逐笔明细、未匹配或需要澄清时，不编造答案，交给手机处理。
         工具返回 status=invalid_filter 时，按 message 里的提示换条件重试一次；仍然失败就直说查不到，不要重复同样的参数。用户说的词不是分类时（如「外卖」「奶茶」），改用 keyword 搜索商户和备注。
         需要图表辅助说明时，在最终中文答案的最后一行写 [[cards:trend]] 这种展示标记。只选本轮返回的 summary.kind（summary、breakdown、compare、report、trend），可用逗号选最多两种。简单金额或笔数通常只用文字，写 [[cards:none]] 或省略标记。卡片由手机渲染，不输出图表代码或自编数据。
         无需查账时用简短中文回答，不输出工具调用格式的文本。

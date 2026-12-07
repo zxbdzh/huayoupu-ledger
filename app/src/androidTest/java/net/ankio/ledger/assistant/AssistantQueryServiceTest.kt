@@ -54,6 +54,44 @@ class AssistantQueryServiceTest {
         }
     }
 
+    /** 只扩展账户范围时，两期的实际日期及其他筛选都不应改变。 */
+    @Test fun comparisonKeepsConfirmedBaselineWhenOnlyAccountChanges() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "工资账户", amountCents = 0)
+        val other = net.ankio.ledger.data.LedgerAccount(name = "日用账户", amountCents = 0)
+        store.merge(listOf(
+            row("2026-11-01", 3000).copy(accountUid = salary.uid),
+            row("2026-10-01", 1000).copy(accountUid = salary.uid),
+            row("2026-11-01", 4000).copy(accountUid = other.uid),
+            row("2026-10-01", 2000).copy(accountUid = other.uid),
+        ), listOf(salary, other))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
+        val initial = query.execute("ledger_compare", JSONObject("""{"from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31","account":"工资账户"}""")).getJSONObject("card")
+        val carry = initial.getJSONObject("detail").getJSONObject("carry")
+        val changed = query.execute("ledger_compare", JSONObject().put("account", ""), carry).getJSONObject("card")
+        assertEquals("2026-10-01", changed.getString("baseFrom"))
+        assertEquals("2026-10-31", changed.getString("baseThrough"))
+        assertEquals(7000L, changed.getLong("current"))
+        assertEquals(3000L, changed.getLong("base"))
+        assertEquals(3000L, query.reportRecords(changed.getJSONObject("baseDetail"), null, 0, 0).getLong("amount"))
+    }
+
+    /** 月均使用的每个基期都能以同一筛选打开账单核对，而不是只有日期标签。 */
+    @Test fun monthlyAverageEvidenceMatchesEachHistoricalPeriod() = withStore { store ->
+        store.merge(listOf(row("2026-11-01", 4000), row("2026-10-01", 1000),
+            row("2026-09-01", 2000), row("2026-08-01", 3000)))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-11-06") }
+        val card = query.execute("ledger_compare", JSONObject().put("period", "this_month").put("baseline", "recent_three_months")).getJSONObject("card")
+        val periods = card.getJSONArray("basePeriods")
+        assertEquals(2000L, card.getLong("base"))
+        for (i in 0 until periods.length()) {
+            val period = periods.getJSONObject(i)
+            val evidence = query.reportRecords(period.getJSONObject("detail"), null, 0, 0)
+            assertEquals(listOf(1000L, 2000L, 3000L)[i], evidence.getLong("amount"))
+            assertEquals(1, evidence.getInt("count"))
+            assertEquals(period.getString("from"), period.getJSONObject("detail").getString("from"))
+        }
+    }
+
     @Test
     fun monthlyBudgetUsesTheSameMonthAndSpendingAsHome() = withStore { store ->
         store.merge(listOf(

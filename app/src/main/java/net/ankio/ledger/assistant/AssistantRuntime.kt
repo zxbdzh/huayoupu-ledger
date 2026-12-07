@@ -11,6 +11,7 @@ import net.ankio.ledger.data.CategoryCatalog
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -57,18 +58,38 @@ class AssistantRuntime(
         if (REFUND_TOTAL_REQUEST.containsMatchIn(intent)) {
             return AssistantResult(status = "unsupported", explanation = "暂不支持汇总退款金额，可查询退款账单明细。")
         }
+        // 选择与依据均由 Controller 从当前会话最后一轮取回，不交给模型推断授权。
+        if (selection?.optString("advice") in ADVICE_CHOICES) selection?.optJSONObject("adviceEvidence")?.let { evidence ->
+            return AssistantResult("ok", adviceAnswer(evidence, selection.optString("advice") == "想听建议"))
+        }
+        // 省略式原因追问只改月份；本机沿用实际查过的范围，避免模型漏查或带回旧筛选。
+        if (MONTH_CHANGE_REASON.matches(intent)) return compareLastQueryThisMonth(question, previous, selection, onCard, onCarry, onChoice)
+        val comparison = selection?.optString("comparison")?.takeIf { it in COMPARISON_CHOICES }
+        if (comparison == COMPARISON_CHOICES[1] && metricDecision(question).metric == "count") {
+            return AssistantResult("unsupported", "前三个月同期月均暂不支持笔数对比，可以改问和上月同期比。")
+        }
+        if (comparison == null && VAGUE_COMPARISON.containsMatchIn(intent) && !EXPLICIT_BASELINE.containsMatchIn(intent)) {
+            onChoice(JSONObject().put("field", "comparison").put("candidates", org.json.JSONArray(COMPARISON_CHOICES)))
+            return AssistantResult("needs_clarification", "想拿哪段时间来比较？可以跟上月同期比，也可以跟前三个月同期的平均水平比。")
+        }
         val redaction = AssistantRedaction()
         return try {
             val toolsUsed = AtomicInteger(0)
             val cards = linkedMapOf<String, JSONObject>()
             val failures = mutableListOf<Triple<String, String, String>>()
             var localAnswer = ""
+            var detailAnswer: String? = null
+            var modelCanAnswer = false
+            var comparisonCard: JSONObject? = null
+            var answerCarry: JSONObject? = null
+            var answeredBudget = false
             var unsupportedTool = false
             // 内容类问题仍由本机回答；即使模型误用了统计工具，也不把统计当成商品或菜品明细。
             val suppressCards = isContentQuestion(question)
-            val followUp = isFollowUp(question)
+            val clearAccount = ALL_ACCOUNTS.matches(intent.trimEnd('。', '？', '?', '！', '!'))
+            val followUp = clearAccount || isFollowUp(question)
             // 自带新主题或自带时间与统计谓词的完整问句都按新查询处理，旧分类、商户和金额门槛一律不带。
-            val newTopic = followUp && (introducesTopic(question) || isSelfContained(question))
+            val newTopic = followUp && !clearAccount && (introducesTopic(question) || isSelfContained(question))
             // 工具执行与后续回放共用同一个口径，内部控制值不混入工具结果。
             // 省略式追问沿用上一轮的口径（随 carry 保存）；问题自己说了指标时不覆盖。
             val inheritedMetric = previous?.optString("metric")?.takeIf { it in METRIC_VALUES }
@@ -88,27 +109,62 @@ class AssistantRuntime(
                 newTopic -> structuralOnly(previous)
                 else -> previous
             }
-            val querySelection = if (metric == "balance") withoutDirection(selection) else selection
+            val querySelection = (if (metric == "balance") withoutDirection(selection) else selection)?.let {
+                JSONObject(it.toString())
+            } ?: JSONObject()
+            // 「全部账户」是用户明确撤销一个筛选，不是换主题；也不能被模型重复的旧账户盖回。
+            if (clearAccount) {
+                val filters = querySelection.optJSONObject("filters") ?: JSONObject().also { querySelection.put("filters", it) }
+                filters.put("account", "")
+            }
             // 只有真正的省略追问才需要旧问句的语境；完整问题加语气词不必回放历史。
             val needsContext = followUp && !newTopic
             val tools = AssistantTools.all(
                 queryService, queryPrevious,
                 onCard = { card -> if (!suppressCards) cards[card.getString("kind")] = card },
-                // 口径随条件一起保存，追问才能沿用；QueryService 不认识该键，只在本机传递。
-                onCarry = { carry -> onCarry(JSONObject(carry.toString()).put("metric", metric)) },
                 selection = querySelection,
-                onChoice = onChoice,
+                onChoice = { choice ->
+                    // 比较口径已经选定后再消歧账户/商户，不能把前一步选择丢掉而反复追问。
+                    if (comparison != null) choice.put("comparison", comparison)
+                    onChoice(choice)
+                },
                 requiredMetric = metric,
-                onResult = { name, result ->
+                onResult = { name, result, hasSummary ->
                     val status = result.getString("status")
                     // 修正后成功就使用新查询结果，不让同一工具的旧筛选错误盖住答案。
                     if (status == "ok") failures.removeAll { it.first == name && it.second == "invalid_filter" }
                     else failures += Triple(name, status, result.optString("message"))
                     if (status == "ok") {
                         val card = result.getJSONObject("card")
+                        // 与正文兜底使用同一次查询，不能借前一个工具的摘要回答本机专属结果。
+                        if (comparisonCard == null || name == "ledger_compare") {
+                            modelCanAnswer = hasSummary
+                            answeredBudget = name == "ledger_budget"
+                            // 下一问沿用本轮实际采用的结果，后续辅助查询不能覆盖比较卡的范围。
+                            if (!suppressCards || name == "ledger_list") {
+                                val carryMetric = card.optString("metric")
+                                    .takeIf { card.optString("kind") == "compare" && it in setOf("amount", "count") } ?: metric
+                                answerCarry = JSONObject(card.getJSONObject("detail").getJSONObject("carry").toString())
+                                    .put("metric", carryMetric)
+                            }
+                        }
                         when (name) {
-                            "ledger_list" -> localAnswer = ledgerListAnswer(card)
-                            "ledger_budget" -> localAnswer = budgetAnswer(card)
+                            "ledger_list" -> if (comparisonCard == null) {
+                                localAnswer = ledgerListAnswer(card)
+                                detailAnswer = localAnswer
+                            }
+                            "ledger_budget" -> if (comparisonCard == null) localAnswer = budgetAnswer(card)
+                            "ledger_compare" -> {
+                                comparisonCard = card
+                                localAnswer = if (metric in setOf("none", "balance")) {
+                                    "本机周期比较按收入或支出计算，不能作为${if (metric == "balance") "结余" else "本轮所需"}依据。"
+                                } else if (card.optString("kind") == "report" && metric == "count") {
+                                    "${card.getString("from")} 至 ${card.getString("through")}，本期共 ${card.getLong("count")} 笔；同期月均报告按金额计算，不能作为笔数对比。"
+                                } else comparisonAnswer(card, question)
+                            }
+                            "ledger_summary", "ledger_breakdown", "ledger_trend" -> if (comparisonCard == null) {
+                                localAnswer = statisticsAnswer(card, metric)
+                            }
                         }
                     }
                 },
@@ -124,10 +180,20 @@ class AssistantRuntime(
                             return AssistantOutbound.toolPayload(tool.name, "invalid_filter", null)
                         }
                         val queryArgs = JSONObject(localArgs.toString()).apply {
+                            // 只换账户时，工具仍可选择展示方式，但不能改动已确认的查询范围。
+                            if (clearAccount && queryPrevious != null) {
+                                keys().asSequence().toList().filterNot { it in QUERY_PRESENTATION_KEYS }.forEach(::remove)
+                            }
                             if (metric == "balance") remove("direction")
                             // 用户明确说了口径、口径来自上一轮继承、或模型漏传/传了非法值时，
                             // 用本机判定的指标兜底；只有「本轮没指定、也没继承」时才信模型。
                             // 只有 baseline 且没有自定义基期才是金额月报；否则仍是普通对比，必须按本轮指标。
+                            if (tool.name == "ledger_compare" && comparison != null) {
+                                // 候选只确定周期与基准，原问题中的账户、分类等仍按正常工具参数解析。
+                                listOf("from", "through", "days", "months", "baseFrom", "baseThrough", "baseline").forEach(::remove)
+                                put("period", "this_month")
+                                if (comparison == COMPARISON_CHOICES[1]) put("baseline", "recent_three_months")
+                            }
                             val modelMetric = optString("metric")
                             val monthlyReport = optString("baseline") == "recent_three_months" &&
                                 optString("baseFrom").isBlank() && optString("baseThrough").isBlank()
@@ -155,7 +221,8 @@ class AssistantRuntime(
             try {
                 val sessionId = UUID.randomUUID().toString()
                 runner.sessionService.createSession(SessionKey(APP_NAME, USER_ID, sessionId))
-                val prompt = replay(history, question, needsContext, redaction)
+                val prompt = replay(history, question, needsContext, redaction) +
+                    if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。" else ""
                 val events = withTimeout(TIMEOUT_MS) {
                     runner.runAsync(
                         APP_NAME, USER_ID, sessionId,
@@ -168,35 +235,203 @@ class AssistantRuntime(
                 val error = events.firstNotNullOfOrNull { it.errorMessage?.takeIf(String::isNotBlank) }
                 val failure = failures.firstOrNull { it.second == "needs_clarification" } ?: failures.firstOrNull()
                 if (failure != null) return AssistantResult(status = failure.second, explanation = failure.third)
-                if (localAnswer.isNotBlank()) return AssistantResult(status = "ok", explanation = localAnswer)
-                if (toolsUsed.get() > MAX_TOOL_CALLS) return AssistantResult(status = "failed", error = "查询步骤太多，换个更具体的问法试试")
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
-                    val message = if (cards.isEmpty()) "解释没有返回，请重试" else "解释没有返回，可查看下方卡片或重试"
-                    return AssistantResult(status = "failed", error = message, detail = "EventError")
+                    return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
                 }
-                if (suppressCards && toolsUsed.get() > 0) return AssistantResult(status = "ok", explanation = "请按商户或分类重新询问账单明细。")
+                val budgetComparison = answeredBudget && ("预算" in question || "限额" in question)
+                if (comparisonCard == null && (comparison != null ||
+                    (!budgetComparison && COMPARISON_REQUEST.containsMatchIn(question)))) {
+                    return AssistantResult("needs_clarification", "这次没查到两段时间的结果，暂时比不了。")
+                }
                 val text = events.lastOrNull()?.content?.takeIf { content ->
                     content.role == "model" && content.parts.none { it.functionCall != null || it.functionResponse != null }
                 }?.parts?.mapNotNull { it.text }?.joinToString("").orEmpty().trim()
-                val restored = redaction.restore(text)
-                val marker = restored.lineSequence().lastOrNull()?.trim().orEmpty()
-                val explanation = CARD_MARKER.replace(restored, "").trim()
+                val explanation = redaction.restore(CARD_MARKER.replace(text, "")).trim()
+                if (localAnswer.isNotBlank()) {
+                    if (suppressCards) {
+                        if (detailAnswer != null) answerCarry?.let(onCarry)
+                        return AssistantResult("ok", detailAnswer ?: "请按商户或分类重新询问账单明细。")
+                    }
+                    val evidence = comparisonCard
+                    // 原因和个性化建议有单独的本机处理路径，不能用自由正文绕过。
+                    val useModelAnswer = modelCanAnswer && explanation.isNotBlank() &&
+                        !REASON_QUESTION.containsMatchIn(question) && !ADVICE_REQUEST.containsMatchIn(question) &&
+                        !(metric == "count" && evidence?.optString("kind") == "report")
+                    if (useModelAnswer && WRITE_SUCCESS.containsMatchIn(explanation)) return writeRefusal()
+                    if (evidence != null) {
+                        onCard(evidence)
+                        if (metric !in setOf("none", "balance") && !(metric == "count" && evidence.optString("kind") == "report")) {
+                            offerAdvice(evidence, onChoice)
+                        }
+                    } else {
+                        val marker = text.lineSequence().lastOrNull()?.trim().orEmpty()
+                        val selected = CARD_MARKER.matchEntire(marker)?.groupValues?.get(1)?.split(',')?.map(String::trim).orEmpty()
+                        if ("none" !in selected) selected.distinct().mapNotNull(cards::get).take(MAX_CARDS).forEach(onCard)
+                    }
+                    val answer = if (useModelAnswer && !MODEL_MOTIVE_OR_ADVICE.containsMatchIn(explanation)) {
+                        explanation
+                    } else localAnswer
+                    answerCarry?.let(onCarry)
+                    return AssistantResult(status = "ok", explanation = answer)
+                }
+                if (toolsUsed.get() > MAX_TOOL_CALLS) return AssistantResult(status = "failed", error = "查询步骤太多，换个更具体的问法试试")
+                if (suppressCards && toolsUsed.get() > 0) return AssistantResult(status = "ok", explanation = "请按商户或分类重新询问账单明细。")
                 // 模型没有写权限。即使没有发起工具调用，也不能展示它声称完成了修改的文字。
                 if (WRITE_SUCCESS.containsMatchIn(explanation)) return writeRefusal()
-                if (explanation.isBlank()) {
-                    cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
-                    return AssistantResult(status = "failed", error = "模型没有给出文字回答，请重试")
+                if (explanation.isBlank()) return AssistantResult(status = "failed", error = "模型没有给出文字回答，请重试")
+                // 没有成功的本机查询就没有可核实事实；未知措辞也不借模型正文绕过建议同意。
+                if (ADVICE_REQUEST.containsMatchIn(question)) {
+                    return AssistantResult("needs_clarification", "你想先看看哪一类开销？可以从最近一个月的账单聊起。")
                 }
-                val selected = CARD_MARKER.matchEntire(marker)?.groupValues?.get(1)?.split(',')?.map(String::trim).orEmpty()
-                if ("none" !in selected) selected.distinct().mapNotNull(cards::get).take(MAX_CARDS).forEach(onCard)
-                AssistantResult(status = "ok", explanation = explanation)
+                if (LEDGER_QUESTION.containsMatchIn(question)) {
+                    return AssistantResult("needs_clarification", "这次没查到结果。你想看哪段时间、哪一类账单？")
+                }
+                AssistantResult("ok", "我可以帮你查账。比如，你想看看这个月在吃饭或打车上花了多少吗？")
             } finally {
                 runner.close()
             }
         } finally {
             redaction.close()
         }
+    }
+
+    private fun compareLastQueryThisMonth(
+        question: String,
+        previous: JSONObject?,
+        selection: JSONObject?,
+        onCard: (JSONObject) -> Unit,
+        onCarry: (JSONObject) -> Unit,
+        onChoice: (JSONObject) -> Unit,
+    ): AssistantResult {
+        if (previous == null || previous.optString("queryKind") == "budget") {
+            return AssistantResult("needs_clarification", "你想比较这个月哪一类账单？可以告诉我分类或账户。")
+        }
+        val inheritedMetric = previous.optString("metric")
+        if (inheritedMetric in setOf("none", "balance")) {
+            return AssistantResult("needs_clarification", "你想比较金额还是笔数？请注明是收入还是支出。")
+        }
+        val metric = if (inheritedMetric == "count") "count" else "amount"
+        val args = JSONObject().put("period", "this_month").put("metric", metric)
+        val result = queryService.execute("ledger_compare", args, previous, selection)
+        val status = result.getString("status")
+        if (status != "ok") {
+            if (status == "needs_clarification") onChoice(result)
+            return AssistantResult(status, result.optString("message"))
+        }
+        val card = result.getJSONObject("card")
+        onCarry(JSONObject(card.getJSONObject("detail").getJSONObject("carry").toString()).put("metric", metric))
+        onCard(card)
+        offerAdvice(card, onChoice)
+        return AssistantResult("ok", comparisonAnswer(card, question))
+    }
+
+    /** 统计正文只排版本机结果，不拼接模型补写的金额、原因或建议。 */
+    private fun statisticsAnswer(card: JSONObject, metric: String): String {
+        val range = spokenRange(card.getString("from"), card.getString("through"))
+        val direction = card.getJSONObject("detail").optString("direction")
+        fun amount(value: Long) = "${centsToText(value)} 元"
+        fun item(name: String, value: Long, count: Long): String = when (metric) {
+            "count" -> "$name $count 笔"
+            "both" -> "$name${amount(value)}，$count 笔"
+            "none" -> "${name}已核对"
+            else -> "$name${amount(value)}"
+        }
+        val fact = when (card.getString("kind")) {
+            "summary" -> {
+                val totals = card.getJSONObject("totals")
+                if (metric == "balance") "结余${amount(totals.getLong("balance"))}" else buildList {
+                    if (direction != "EXPENSE") add(item("收入", totals.getLong("income"), totals.getLong("incomeCount")))
+                    if (direction != "INCOME") add(item("支出", totals.getLong("expense"), totals.getLong("expenseCount")))
+                }.joinToString("；")
+            }
+            "breakdown" -> if (metric == "balance") "分类排行不能表示结余，请改查收支汇总" else card.getJSONArray("rows").let { rows ->
+                (0 until rows.length()).joinToString("；") { i ->
+                    val row = rows.getJSONObject(i)
+                    item(row.getString("name"), row.getLong("amount"), row.getLong("count"))
+                }
+            }
+            "trend" -> card.getJSONArray("series").let { rows ->
+                (0 until rows.length()).joinToString("；") { i ->
+                    val row = rows.getJSONObject(i)
+                    if (metric == "balance") "${row.getString("label")}结余${amount(row.getLong("income") - row.getLong("expense"))}"
+                    else buildList {
+                        if (direction != "EXPENSE") add(item("${row.getString("label")}收入", row.getLong("income"), row.getLong("incomeCount")))
+                        if (direction != "INCOME") add(item("${row.getString("label")}支出", row.getLong("expense"), row.getLong("expenseCount")))
+                    }.joinToString("，")
+                }
+            }
+            else -> "已核对本机账单"
+        }
+        val scope = accountAndCategory(card)?.let { "，看的是$it" }.orEmpty()
+        return "$fact。$range$scope。"
+    }
+
+    private fun accountAndCategory(card: JSONObject): String? {
+        val carry = card.optJSONObject("detail")?.optJSONObject("carry") ?: return null
+        val account = carry.optString("account").takeIf(String::isNotBlank)
+        val category = carry.optString("category").substringAfterLast('/').takeIf(String::isNotBlank)
+        return listOfNotNull(account, category).joinToString("里的").takeIf(String::isNotBlank)
+    }
+
+    /** 正文先说差额，完整日期由比较卡和账单明细保留。 */
+    private fun comparisonAnswer(card: JSONObject, question: String): String {
+        val count = card.optString("metric") == "count"
+        val income = card.optString("direction") == "INCOME"
+        val subject = if (income) "收入" else "支出"
+        fun value(key: String) = if (count) "${card.getLong(key)} 笔" else "${centsToText(card.getLong(key))} 元"
+        val currentRange = spokenRange(card.getString("from"), card.getString("through"))
+        val scope = accountAndCategory(card)?.let { "${it}这部分" }.orEmpty()
+        val current = when {
+            count -> "$currentRange，${scope}有 ${value("current")}${subject}账单"
+            income -> "$currentRange，${scope}进账 ${value("current")}"
+            else -> "$currentRange，${scope}花了 ${value("current")}"
+        }
+        if (!card.has("base")) return "$current。之前的账单还不够，暂时比不了。"
+
+        val baseRange = if (card.optString("kind") == "report") "前三个月同期平均"
+            else spokenRange(card.getString("baseFrom"), card.getString("baseThrough"))
+        val delta = card.getLong("delta")
+        val ratio = if (card.isNull("ratio")) 0.0 else card.optDouble("ratio")
+        val difference = when {
+            count && delta == 0L -> "两段时间的${subject}笔数一样"
+            count -> "${subject}${if (delta > 0) "多" else "少"}了 ${kotlin.math.abs(delta)} 笔"
+            // 月均差额可能不到一分钱，取整后也不能说成持平。
+            delta == 0L && kotlin.math.abs(ratio) > 0.005 ->
+                "${if (ratio > 0) "多" else "少"}${if (income) "进账" else "花"}了不到 0.01 元"
+            delta == 0L -> "两段时间的${subject}金额一样"
+            else -> "${if (delta > 0) "多" else "少"}${if (income) "进账" else "花"}了 ${centsToText(kotlin.math.abs(delta))} 元"
+        }
+        val answer = "$difference。$current，${baseRange}是 ${value("base")}。"
+        return if (REASON_QUESTION.containsMatchIn(question)) "${answer}光凭账单看不出为什么。" else answer
+    }
+
+    private fun spokenRange(from: String, through: String): String {
+        val start = LocalDate.parse(from)
+        val end = LocalDate.parse(through)
+        fun day(date: LocalDate) = "${date.monthValue}月${date.dayOfMonth}日"
+        if (start == end) return "${start.year}年${day(start)}"
+        if (start.year != end.year) return "${start.year}年${day(start)}到${end.year}年${day(end)}"
+        if (start.month == end.month && start.dayOfMonth == 1 && end.dayOfMonth == end.lengthOfMonth()) {
+            return "${start.year}年${start.monthValue}月"
+        }
+        return "${start.year}年${day(start)}到${day(end)}"
+    }
+
+    private fun offerAdvice(card: JSONObject, onChoice: (JSONObject) -> Unit) {
+        if (card.optString("direction") == "INCOME" || card.optString("metric") == "count" ||
+            !card.has("base") || card.optLong("delta") <= 0) return
+        // 提议连同本轮证据保存，只能由本会话最后一轮的明确选择激活。
+        onChoice(JSONObject().put("field", "advice").put("candidates", org.json.JSONArray(ADVICE_CHOICES))
+            .put("evidence", JSONObject(card.toString())))
+    }
+
+    private fun adviceAnswer(card: JSONObject, accepted: Boolean): String {
+        if (!accepted) return "好，那就先看到这儿。"
+        val category = card.optJSONArray("rows")?.optJSONObject(0)?.optString("name")?.takeIf(String::isNotBlank)
+        val increase = centsToText(card.getLong("delta"))
+        val where = category?.let { "「$it」的开销涨得最多，可以从这类账单看起。" }.orEmpty()
+        return "${where}多花的这 $increase 元，先看看有没有哪几笔是一次性的。要是下个月还会花，再想想要不要调整。"
     }
 
     private fun writeRefusal() = AssistantResult(
@@ -298,7 +533,11 @@ class AssistantRuntime(
     }
 
     /** 分转元，仅用于明细归纳回显。 */
-    private fun centsToText(cents: Long): String = "%d.%02d".format(cents / 100, cents % 100)
+    private fun centsToText(cents: Long): String {
+        val signed = if (cents < 0) "−" else ""
+        val absolute = kotlin.math.abs(cents)
+        return "$signed%d.%02d".format(absolute / 100, absolute % 100)
+    }
 
     /**
      * 内容类问法：问「吃了什么、是不是吃了火锅」而不是金额、笔数、排行或对比。
@@ -498,6 +737,19 @@ class AssistantRuntime(
         // 追问只回放最近一轮查询，更早的话题不携带。
         const val MAX_HISTORY_TURNS = 1
         const val MAX_CARDS = 2
+        val COMPARISON_REQUEST = Regex("对比|比较|比上|比\\s*\\d+月|(?:多|少)花.*(?:上月|上个月)|(?:支出|收入).*(?:多了多少|少了多少)")
+        val LEDGER_QUESTION = Regex("花了多少|花得多|花多|支出|收入|金额|笔数|几笔|结余|查账|账单|预算|报销|退款|走势|排行|合计|余额")
+        // shortcut: 只拦明显的归因或劝告；需要保证不输出任何推测时，应改用本机正文。
+        val MODEL_MOTIVE_OR_ADVICE = Regex("因为|由于|归因于|冲动消费|情绪性消费|建议|不妨|最好|应该|应当|别再|可以考虑")
+        val ADVICE_REQUEST = Regex("建议|怎么省|如何省|该不该|怎么办")
+        val REASON_QUESTION = Regex("为什么|为啥|什么原因|怎么会|是不是因为|是因为")
+        val MONTH_CHANGE_REASON = Regex("(?:为什么|为啥|怎么会)\\s*(?:这个月|本月)\\s*(?:多|少)了[吗呢嘛]?[？?。！!]*")
+        val COMPARISON_CHOICES = listOf("本月至今与上月同期", "本月至今与前三个月同期月均")
+        val ADVICE_CHOICES = listOf("想听建议", "只看事实")
+        val VAGUE_COMPARISON = Regex("(?:最近|近期|这阵子|这段时间).*?(?:花得?多|花多|花费多|支出多|开销大)")
+        val EXPLICIT_BASELINE = Regex("(?:和|与|比|对比).*(?:上月|上个月|前三个月|去年|预算|限额)")
+        val ALL_ACCOUNTS = Regex("(?:(?:那就|那)?(?:改看|改查|换成|看|查)?\\s*(?:全部|所有)账户|(?:不限制|不限)账户)[吧呢]?")
+        val QUERY_PRESENTATION_KEYS = setOf("groupBy", "limit", "sort", "metric")
         val FOLLOW_PREFIXES = listOf(
             "那", "那么", "还是", "继续", "刚才", "上面", "前面", "它", "同样", "再看", "改看", "换成",
         )

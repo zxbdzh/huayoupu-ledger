@@ -5,6 +5,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import net.ankio.ledger.LedgerApp
 import net.ankio.ledger.WebUiProbe
+import net.ankio.ledger.core.Capture
+import net.ankio.ledger.core.Direction
+import net.ankio.ledger.core.ParsedBill
+import net.ankio.ledger.core.RecordState
+import net.ankio.ledger.core.Source
+import net.ankio.ledger.data.LedgerAccount
+import net.ankio.ledger.data.LedgerRecord
 import net.ankio.ledger.ui.MainActivity
 import org.json.JSONObject
 import org.junit.After
@@ -16,6 +23,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.LocalDate
+import java.time.ZoneId
 
 /** 会话持久化、中断恢复与对话授权边界。 */
 @RunWith(AndroidJUnit4::class)
@@ -176,6 +185,172 @@ class AssistantSessionTest {
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+        }
+    }
+
+    /** 同意只属于当前会话最后一轮：忽略、拒绝、换话题及新聊天都不产生持续授权。 */
+    @Test fun adviceConsentIsBoundToLatestTurnAndSession() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        val savedAssistant = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val ids = mutableListOf<String>()
+        var requests = 0
+        val evidence = JSONObject("""{"kind":"compare","metric":"amount","direction":"EXPENSE","from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31","current":3000,"base":1000,"delta":2000}""")
+        fun session(): String = assistant.sessions.create().getString("id").also(ids::add)
+        fun offer(id: String) {
+            val index = assistant.sessions.startTurn(id, "两期支出变化")
+            assistant.sessions.finishTurn(id, index, JSONObject().put("state", "completed").put("status", "ok")
+                .put("question", "两期支出变化").put("explanation", "支出增加20元")
+                .put("choice", JSONObject().put("field", "advice").put("candidates", org.json.JSONArray(listOf("想听建议", "只看事实")))
+                    .put("evidence", evidence)))
+        }
+        fun waitForTurn(id: String): JSONObject {
+            val deadline = System.currentTimeMillis() + 15_000
+            while (System.currentTimeMillis() < deadline) {
+                val turns = assistant.sessions.load(id)!!.getJSONArray("turns")
+                val last = turns.getJSONObject(turns.length() - 1)
+                if (last.optString("state") != "running") return last
+                Thread.sleep(30)
+            }
+            throw AssertionError("本机建议轮次没有完成")
+        }
+        try {
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, if (savedVision.hasApiKey) null else "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests++
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject().put("content", "收到"))))
+                }
+            }
+            val untouched = session().also(::offer)
+            val declined = session().also(::offer)
+            val accepted = session().also(::offer)
+            val waiting = assistant.sessions.load(untouched)!!.getJSONArray("turns")
+            assertEquals(1, waiting.length())
+            assertEquals("支出增加20元", waiting.getJSONObject(0).getString("explanation"))
+            assertEquals(0, requests)
+            assertNull(assistant.ask(declined, "不用了"))
+            val refusal = waitForTurn(declined).getString("explanation")
+            assertEquals("好，那就先看到这儿。", refusal)
+            assertTrue(assistant.sessions.load(declined)!!.getJSONArray("turns").getJSONObject(0)
+                .getString("explanation").contains("支出增加20元"))
+            assertNotNull(assistant.choose(declined, "advice", "想听建议"))
+            assertNull(assistant.choose(accepted, "advice", "想听建议", 0))
+            val advice = waitForTurn(accepted).getString("explanation")
+            assertTrue(advice.contains("一次性"))
+            assertTrue(advice.contains("20.00"))
+            assertFalse(advice.contains("30.00"))
+            assertEquals(0, requests)
+            val delayed = session().also(::offer)
+            offer(delayed)
+            assertNotNull(assistant.choose(delayed, "advice", "想听建议", 0))
+            assertEquals(2, assistant.sessions.load(delayed)!!.getJSONArray("turns").length())
+            assertNull(assistant.choose(delayed, "advice", "只看事实", 1))
+            waitForTurn(delayed)
+            val changed = session().also(::offer)
+            assertNull(assistant.ask(changed, "你好"))
+            waitForTurn(changed)
+            assertNotNull(assistant.choose(changed, "advice", "想听建议"))
+            assertNotNull(assistant.choose(session(), "advice", "想听建议"))
+            assertEquals(1, requests)
+        } finally {
+            assistant.cancel()
+            assistant.transport = savedTransport
+            ids.forEach(assistant.sessions::delete)
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
+                savedVision.model, savedVision.retries, null)
+            if (!savedVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+        }
+    }
+
+    @Test fun typedComparisonChoiceKeepsTheOriginalQuestionForAccountClarification() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        val savedAssistant = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val sessionId = assistant.sessions.create().getString("id")
+        val first = app.store.saveAccount(LedgerAccount(name = "合成工资甲", amountCents = 100_000))
+        val second = app.store.saveAccount(LedgerAccount(name = "合成工资乙", amountCents = 100_000))
+        val today = LocalDate.now()
+        val month = today.withDayOfMonth(1)
+        val lastMonth = month.minusMonths(1)
+        val lastMonthEnd = month.minusDays(1)
+        val baseThrough = lastMonth.withDayOfMonth(minOf(today.dayOfMonth, lastMonthEnd.dayOfMonth))
+        val ids = mutableListOf<Long>()
+        val category = "交通/打车租车"
+        fun seed(date: LocalDate, amount: Long, account: LedgerAccount) {
+            val at = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "assistant-session-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, "合成打车账单", category, at, null, true, "", true),
+                state = RecordState.POSTED,
+            ), selectedAccountUid = account.uid, accountSelectionSpecified = true).id
+        }
+        fun turn(index: Int): JSONObject {
+            val deadline = System.currentTimeMillis() + 15_000
+            while (System.currentTimeMillis() < deadline) {
+                val result = assistant.sessions.load(sessionId)?.getJSONArray("turns")?.optJSONObject(index)
+                if (result != null && result.optString("state") != "running" && !assistant.isRunning) return result
+                Thread.sleep(30)
+            }
+            throw AssertionError("澄清轮次没有完成")
+        }
+        try {
+            seed(month, 3000, first)
+            seed(lastMonth, 1000, first)
+            seed(lastMonth, 7000, second)
+            // 上月已覆盖全月时没有同期外日期，仍用账户与基期断言校验实际查询。
+            if (baseThrough < lastMonthEnd) seed(lastMonthEnd, 9000, first)
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, if (savedVision.hasApiKey) null else "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    val messages = body.getJSONArray("messages")
+                    val last = messages.getJSONObject(messages.length() - 1)
+                    val message = JSONObject().put("role", "assistant")
+                    if (last.optString("role") == "user") {
+                        // 故意让模型给出错误基准，本机必须沿用用户已确认的上月同期。
+                        val args = JSONObject().put("period", "this_month").put("baseline", "recent_three_months")
+                            .put("account", "合成工资").put("category", category).toString()
+                        message.put("tool_calls", org.json.JSONArray().put(JSONObject().put("id", "call_1")
+                            .put("type", "function").put("function", JSONObject().put("name", "ledger_compare").put("arguments", args))))
+                    } else message.put("content", "已查")
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", message)))
+                }
+            }
+            assertNull(assistant.ask(sessionId, "最近工资账户的打车花得多吗"))
+            assertEquals("comparison", turn(0).getJSONObject("choice").getString("field"))
+            assertNull(assistant.ask(sessionId, "和上月比"))
+            assertEquals("account", turn(1).getJSONObject("choice").getString("field"))
+            assertNull(assistant.choose(sessionId, "account", first.name, 1))
+            val resolved = turn(2)
+            assertEquals("ok", resolved.getString("status"))
+            assertEquals("最近工资账户的打车花得多吗", resolved.getString("question"))
+            val card = resolved.getJSONArray("cards").getJSONObject(0)
+            assertEquals("compare", card.getString("kind"))
+            assertEquals(lastMonth.toString(), card.getString("baseFrom"))
+            assertEquals(baseThrough.toString(), card.getString("baseThrough"))
+            assertEquals(3000L, card.getLong("current"))
+            assertEquals(1000L, card.getLong("base"))
+        } finally {
+            assistant.cancel()
+            assistant.transport = savedTransport
+            assistant.sessions.delete(sessionId)
+            ids.forEach(app.store::delete)
+            app.store.deleteAccount(first.id)
+            app.store.deleteAccount(second.id)
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl, savedVision.model, savedVision.retries, null)
+            if (!savedVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
                 savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
         }
     }

@@ -359,7 +359,8 @@ class AssistantRuntimeTest {
             )
         }
         assertEquals("ok", result.status)
-        assertEquals("${merchant}餐饮合计 123.45 元", result.explanation)
+        assertTrue(result.explanation, result.explanation.contains("123.45 元"))
+        assertFalse(result.explanation.contains("合成未知分类"))
         assertEquals(3, transport.requests.size)
         assertEquals(transport.requests.map { JSONObject(it.toString()).put("stream", true).toString() },
             transport.streamed.map(JSONObject::toString))
@@ -402,9 +403,9 @@ class AssistantRuntimeTest {
         assertEquals(note, row.getString("note"))
     }
 
-    /** 模型对同轮请求回传的占位符可还原；占位符分片拼接后仍可匹配完整映射。 */
+    /** 流式占位符即使能还原，也不能代替本机查询证据充当查账答案。 */
     @Test
-    fun streamingResponseRestoresSplitPlaceholderFromCurrentRequest() = withStore { store ->
+    fun streamingPlaceholderWithoutQueryCannotBecomeLedgerFact() = withStore { store ->
         val transport = object : AssistantTransport {
             val requests = mutableListOf<String>()
             override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject =
@@ -428,8 +429,8 @@ class AssistantRuntimeTest {
                 question = "赵六这个月花了多少", onCard = {},
             )
         }
-        assertEquals("ok", result.status)
-        assertEquals("赵六", result.explanation)
+        assertEquals("needs_clarification", result.status)
+        assertFalse(result.explanation.contains("赵六"))
         val sent = transport.requests.single()
         assertFalse(sent.contains("赵六"))
         assertTrue(sent.contains("[[private_"))
@@ -450,7 +451,7 @@ class AssistantRuntimeTest {
         }
         assertEquals("ok", result.status)
         assertFalse(result.explanation.contains("钱七"))
-        assertTrue(result.explanation.contains("未识别的遮盖内容"))
+        assertTrue(result.explanation.contains("我可以帮你查账"))
     }
 
     /** 历史回放会遮盖用户自由文本；分类与月份等查询线索仍可供模型理解。 */
@@ -555,6 +556,292 @@ class AssistantRuntimeTest {
         assertEquals(1000L, expense("上月合成小馆餐饮合计", selection))
     }
 
+    @Test
+    fun monthAndAllAccountsChangeOnlyTheRequestedFilter() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "工资账户", amountCents = 0)
+        val other = net.ankio.ledger.data.LedgerAccount(name = "日用账户", amountCents = 0)
+        val taxi = "交通/打车租车"
+        store.merge(listOf(
+            row("2026-12-02", 3000, "本月出租车", category = taxi).copy(accountUid = salary.uid),
+            row("2026-11-02", 1000, "上月出租车甲", category = taxi).copy(accountUid = salary.uid),
+            row("2026-11-03", 2000, "上月出租车乙", category = taxi).copy(accountUid = other.uid),
+            row("2026-11-04", 9000, "上月外卖", category = "餐饮").copy(accountUid = salary.uid),
+        ), listOf(salary, other))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
+        var carry: JSONObject? = null
+        fun ask(question: String, args: String): Long = runBlocking {
+            val cards = mutableListOf<JSONObject>()
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", args), FakeTransport.text("查到了\n[[cards:summary]]"),
+            ))
+            val result = AssistantRuntime(query, transport, setOf(taxi)).run(
+                "https://example.test/v1", "test", "test", question, previous = carry,
+                onCard = { cards += it }, onCarry = { carry = it },
+            )
+            assertEquals(question, "ok", result.status)
+            cards.single().getJSONObject("totals").getLong("expense")
+        }
+        assertEquals(3000L, ask("本月从工资账户打车花了多少",
+            """{"period":"this_month","category":"交通/打车租车","account":"工资账户","direction":"expense"}"""))
+        assertEquals(1000L, ask("上个月呢？", """{"period":"last_month"}"""))
+        assertEquals(3000L, ask("改看全部账户", """{"reset":true,"account":"工资账户","period":"this_month","category":"餐饮"}"""))
+        assertEquals("", carry?.getString("account"))
+        assertEquals("2026-11-01", carry?.getString("from"))
+        assertEquals(taxi, carry?.getString("category"))
+        assertEquals(2000L, ask("不是全部账户，只看日用账户", """{"period":"last_month","category":"交通/打车租车","account":"日用账户","direction":"expense"}"""))
+    }
+
+    @Test
+    fun whyThisMonthIncreasedUsesBothPeriodsOfTheLastQuery() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "Salary-test", amountCents = 0)
+        val cash = net.ankio.ledger.data.LedgerAccount(name = "现金", amountCents = 0)
+        val transportCategory = "交通/打车租车"
+        store.merge(listOf(
+            row("2026-12-07", 3000, "本月工资账户交通", category = transportCategory).copy(accountUid = salary.uid),
+            row("2026-12-07", 3000, "本月现金交通", category = transportCategory).copy(accountUid = cash.uid),
+            row("2026-11-07", 1000, "同期工资账户交通", category = transportCategory).copy(accountUid = salary.uid),
+            row("2026-11-07", 2000, "同期现金交通", category = transportCategory).copy(accountUid = cash.uid),
+            row("2026-11-25", 5000, "上月下旬交通", category = transportCategory).copy(accountUid = cash.uid),
+            row("2026-12-07", 9000, "本月餐饮").copy(accountUid = cash.uid),
+        ), listOf(salary, cash))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val history = mutableListOf<Pair<String, String>>()
+        val cards = mutableListOf<JSONObject>()
+        var carry: JSONObject? = null
+        fun ask(question: String, vararg replies: JSONObject, localOnly: Boolean = false): AssistantResult = runBlocking {
+            cards.clear()
+            val transport = FakeTransport(replies.toList())
+            val result = AssistantRuntime(query, transport, setOf(transportCategory)).run(
+                "https://example.test/v1", "test", "test", question, history = history.toList(), previous = carry,
+                onCard = { cards += it }, onCarry = { carry = it },
+            )
+            if (localOnly) assertTrue("本机比较不应发出模型请求", transport.requests.isEmpty())
+            history += question to result.status
+            result
+        }
+        fun summary(question: String, args: String): Long {
+            val result = ask(question, FakeTransport.toolCall("ledger_summary", args),
+                FakeTransport.text("查到了\n[[cards:summary]]"))
+            assertEquals(question, "ok", result.status)
+            return cards.single().getJSONObject("totals").getLong("expense")
+        }
+        assertEquals(3000L, summary("这个月 Salary-test 账户交通花了多少？",
+            """{"period":"this_month","category":"交通/打车租车","account":"Salary-test","direction":"expense"}"""))
+        assertEquals(1000L, summary("上个月呢？", """{"period":"last_month"}"""))
+        assertEquals(8000L, summary("改看全部账户。", """{"account":"Salary-test"}"""))
+
+        // 即使模型只回了一段话，本机仍应查到两期可核对的交通账单。
+        val result = ask("为什么这个月多了？", FakeTransport.text("你可以问我这个月花了多少。"), localOnly = true)
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation, result.explanation.contains("多花了 30.00 元"))
+        assertTrue(result.explanation, result.explanation.contains("光凭账单看不出为什么"))
+        val comparison = cards.single()
+        assertEquals("compare", comparison.getString("kind"))
+        assertEquals(3000L, comparison.getLong("delta"))
+        assertEquals("2026-12-01", comparison.getString("from"))
+        assertEquals("2026-12-07", comparison.getString("through"))
+        assertEquals("2026-11-01", comparison.getString("baseFrom"))
+        assertEquals("2026-11-07", comparison.getString("baseThrough"))
+        val expectedPeriods = mapOf(
+            "detail" to mapOf("本月工资账户交通" to 3000L, "本月现金交通" to 3000L),
+            "baseDetail" to mapOf("同期工资账户交通" to 1000L, "同期现金交通" to 2000L),
+        )
+        for ((key, expected) in expectedPeriods) {
+            val records = query.reportRecords(comparison.getJSONObject(key), null, 0, 0).getJSONArray("records")
+            assertEquals(2, records.length())
+            assertEquals(expected, (0 until records.length()).map(records::getJSONObject).associate {
+                it.getString("merchant") to it.getLong("statisticalAmountCents")
+            })
+        }
+    }
+
+    @Test
+    fun monthChangeReasonWithoutQueryAsksForScope() = withStore { store ->
+        val transport = FakeTransport(emptyList())
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "test", "test", "为什么这个月多了？",
+                onCard = { throw AssertionError("没有查询范围时不能出比较卡") },
+            )
+        }
+        assertEquals("needs_clarification", result.status)
+        assertTrue(result.explanation.contains("哪一类账单"))
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    /** 没有周期和基准时在本机澄清，不能让模型替用户挑比较对象。 */
+    @Test
+    fun vagueComparisonAsksBeforeAnyModelRequest() = withStore { store ->
+        val transport = FakeTransport(listOf(FakeTransport.text("你最近花得很多")))
+        val choices = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "test", "test", "我最近花得多吗",
+                onCard = {}, onChoice = { choices += it },
+            )
+        }
+        assertEquals("needs_clarification", result.status)
+        assertTrue(transport.requests.isEmpty())
+        assertEquals("comparison", choices.single().getString("field"))
+        assertTrue(result.explanation.contains("比较"))
+    }
+
+    /** 错金额和消费动机即使由模型返回，也不能混入本机比较事实。 */
+    @Test
+    fun comparisonUsesLocalFactsAndOffersButDoesNotGiveAdvice() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 3000, "合成当期"), row("2026-10-02", 1000, "合成基期")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", """{"from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31"}"""),
+            FakeTransport.text("你因情绪低落多花了9999元，建议以后不买外卖。\n[[cards:none]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val choices = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "test", "test", "11月比10月支出多了多少，为什么",
+                onCard = { cards += it }, onChoice = { choices += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation, result.explanation.startsWith("多花了 20.00 元"))
+        listOf("11月", "30.00 元", "10月", "10.00 元", "账单看不出为什么").forEach {
+            assertTrue(result.explanation, result.explanation.contains(it))
+        }
+        listOf("9999", "情绪低落", "建议以后").forEach { assertFalse(result.explanation.contains(it)) }
+        assertEquals("advice", choices.single().getString("field"))
+        // 正文先说差额，具体日期仍可从比较卡和两期账单核对。
+        val card = cards.single()
+        assertEquals("compare", card.getString("kind"))
+        assertEquals("2026-11-01", card.getString("from"))
+        assertEquals("2026-10-31", card.getString("baseThrough"))
+        assertEquals("EXPENSE", card.getJSONObject("detail").getString("direction"))
+        val base = queryBaseRecords(store, cards.single().getJSONObject("baseDetail"))
+        assertEquals(1000L, base.getLong("amount"))
+        assertEquals(1, base.getJSONArray("records").length())
+    }
+
+    @Test
+    fun ordinaryComparisonFallsBackWhenModelAddsMotivesOrAdvice() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 3000, "合成本期"), row("2026-11-02", 1000, "合成基期")))
+        // 分开验证：单独编原因或单独给建议，都不能借普通查账直接展示。
+        for (modelText in listOf("你因为冲动消费花了9999元。", "多花了20元，建议不吃外卖。")) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_compare", """{"period":"this_month"}"""),
+                FakeTransport.text(modelText),
+            ))
+            val cards = mutableListOf<JSONObject>()
+            val choices = mutableListOf<JSONObject>()
+            val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+            val result = runBlocking {
+                AssistantRuntime(query, transport).run(
+                    "https://example.test/v1", "test", "test", "本月比上月支出多多少",
+                    onCard = { cards += it }, onChoice = { choices += it },
+                )
+            }
+            assertEquals("ok", result.status)
+            assertEquals(2, transport.requests.size)
+            assertTrue(result.explanation, result.explanation.startsWith("多花了 20.00 元"))
+            assertFalse(result.explanation, listOf("9999", "冲动消费", "不吃外卖").any(result.explanation::contains))
+            assertEquals("compare", cards.single().getString("kind"))
+            assertEquals("advice", choices.single().getString("field"))
+        }
+    }
+
+    @Test fun wrongToolCannotSupplyComparisonFactsOrUnrequestedAdvice() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 3000, "合成当期")))
+        for (script in listOf(
+            listOf(FakeTransport.toolCall("ledger_summary", """{"period":"last_month"}"""),
+                FakeTransport.text("多花9999元，因为情绪低落；建议减少消费。")),
+            listOf(FakeTransport.text("多花9999元，因为情绪低落；建议减少消费。")),
+        )) {
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, FakeTransport(script)).run(
+                    "https://example.test/v1", "test", "test", "11月比10月支出多了多少，为什么", onCard = {},
+                )
+            }
+            assertEquals("needs_clarification", result.status)
+            listOf("9999", "情绪低落", "建议减少").forEach { assertFalse(result.explanation.contains(it)) }
+        }
+    }
+
+    @Test fun comparisonChoicePreservesOriginalAccountAndCategory() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "工资账户", amountCents = 0)
+        val other = net.ankio.ledger.data.LedgerAccount(name = "日用账户", amountCents = 0)
+        store.merge(listOf(
+            row("2026-12-01", 3000, "出租车", category = "交通/打车租车").copy(accountUid = salary.uid),
+            row("2026-11-01", 1000, "出租车", category = "交通/打车租车").copy(accountUid = salary.uid),
+            row("2026-12-01", 9000, "外卖").copy(accountUid = salary.uid),
+            row("2026-12-01", 8000, "出租车", category = "交通/打车租车").copy(accountUid = other.uid),
+        ), listOf(salary, other))
+        val transport = FakeTransport(listOf(FakeTransport.toolCall("ledger_compare",
+            """{"account":"工资账户","category":"交通/打车租车","direction":"expense","baseline":"recent_three_months"}"""), FakeTransport.text("乱写")))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                "https://example.test/v1", "test", "test", "最近从工资账户打车花得多吗",
+                selection = JSONObject().put("comparison", "本月至今与上月同期"), onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        assertEquals(3000L, cards.single().getLong("current"))
+        assertEquals(1000L, cards.single().getLong("base"))
+        assertEquals("工资账户", cards.single().getJSONObject("detail").getJSONObject("carry").getString("account"))
+        assertTrue(transport.requests.first().toString().contains("工资账户"))
+    }
+
+    @Test fun followUpKeepsTheDisplayedComparisonScope() = withStore { store ->
+        val taxi = "交通/打车租车"
+        store.merge(listOf(
+            row("2026-12-02", 3000, "出租车", category = taxi),
+            row("2026-11-02", 1000, "出租车", category = taxi),
+            row("2026-12-02", 9000, "外卖"), row("2026-11-02", 2000, "外卖"),
+        ))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", """{"period":"this_month","category":"交通/打车租车"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","category":"餐饮"}""", "call_2"),
+            FakeTransport.text("本月打车多花了 20 元"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        var carry: JSONObject? = null
+        val result = runBlocking {
+            AssistantRuntime(query, transport).run("https://example.test/v1", "test", "test", "本月比上月打车多花多少",
+                onCard = { cards += it }, onCarry = { carry = it })
+        }
+        assertEquals("ok", result.status)
+        assertEquals(2000L, cards.single().getLong("delta"))
+        cards.clear()
+        val noNetwork = FakeTransport(emptyList())
+        val followUp = runBlocking {
+            AssistantRuntime(query, noNetwork).run("https://example.test/v1", "test", "test", "为什么这个月多了？",
+                previous = carry, onCard = { cards += it })
+        }
+        assertEquals("ok", followUp.status)
+        assertEquals(2000L, cards.single().getLong("delta"))
+        assertTrue(noNetwork.requests.isEmpty())
+    }
+
+    @Test fun selectedMonthlyAverageDoesNotSilentlyCompareCountsToLastMonth() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 3000, "本期"), row("2026-11-02", 1000, "同期")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", """{"period":"this_month","metric":"count"}"""),
+            FakeTransport.text("和上月同期一样多"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "test", "test", "最近花得多吗？只看笔数",
+                selection = JSONObject().put("comparison", "本月至今与前三个月同期月均"), onCard = { cards += it },
+            )
+        }
+        assertEquals("unsupported", result.status)
+        assertTrue(result.explanation, result.explanation.contains("笔数"))
+        assertTrue(cards.isEmpty())
+    }
+
+    private fun queryBaseRecords(store: LedgerStore, detail: JSONObject) =
+        AssistantQueryService(store, zone).reportRecords(detail, null, 0, 0)
+
     /** 追问只回放最近一轮查询；更早的无关主题不随请求发给模型。 */
     @Test
     fun followUpReplaySendsOnlyRelevantTurn() = withStore { store ->
@@ -622,6 +909,7 @@ class AssistantRuntimeTest {
             )
         }
         assertEquals("ok", result.status)
+        assertEquals("本月比上月多一笔", result.explanation)
         // 本机卡片就是按笔数算出来的对比，模型参数缺失没有让它退回金额。
         val card = cards.single()
         assertEquals("count", card.getString("metric"))
@@ -1019,14 +1307,14 @@ class AssistantRuntimeTest {
     @Test
     fun budgetAnswerStaysLocalAndDistinguishesUnsetFromReadFailure() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 12561, "合成预算商户")))
-        fun run(limit: () -> Long): Pair<AssistantResult, FakeTransport> {
+        fun run(question: String = "本月预算用了多少", limit: () -> Long): Pair<AssistantResult, FakeTransport> {
             val transport = FakeTransport(listOf(
                 FakeTransport.toolCall("ledger_budget", """{"period":"this_month"}"""),
                 FakeTransport.text("本月预算为 0 元"),
             ))
             val service = AssistantQueryService(store, zone, monthlyLimit = limit) { LocalDate.parse("2026-11-20") }
             val result = runBlocking {
-                AssistantRuntime(service, transport).run("https://example.test/v1", "k", "m", "本月预算用了多少", onCard = {})
+                AssistantRuntime(service, transport).run("https://example.test/v1", "k", "m", question, onCard = {})
             }
             return result to transport
         }
@@ -1038,6 +1326,9 @@ class AssistantRuntimeTest {
         val payload = JSONObject(messages.getJSONObject(messages.length() - 1).getString("content"))
         assertEquals(setOf("status"), payload.keys().asSequence().toSet())
         assertFalse(transport.requests.last().toString().contains("合成预算商户"))
+        val (comparison, _) = run("把本月支出和预算比较一下") { 21844L }
+        assertEquals("ok", comparison.status)
+        assertTrue(comparison.explanation, comparison.explanation.contains("剩余 92.83 元"))
         val (unset, _) = run { 0L }
         assertEquals("ok", unset.status)
         assertTrue(unset.explanation.contains("尚未设置"))

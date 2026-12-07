@@ -45,6 +45,11 @@ class AssistantController(private val app: LedgerApp) {
         if (!settings.allows(config, service.baseUrl, apiKey)) return "请先在设置中开启账本助手并同意发送对话与统计汇总"
         if (apiKey == null) return "API Key 无法读取，请重新填写"
         val session = sessions.load(sessionId) ?: return "会话不存在"
+        // 自由输入的同意也只绑定最后一轮提议；换话题、拒绝或另起会话后不再沿用。
+        val currentSelection = selection ?: replySelection(session, text)
+        val queryQuestion = if (selection == null && currentSelection?.has("comparison") == true) {
+            lastTurn(session)?.let(::clarificationQuestion).orEmpty()
+        } else text
         val index = sessions.startTurn(sessionId, text)
         if (index < 0) return "会话不存在"
 
@@ -62,13 +67,19 @@ class AssistantController(private val app: LedgerApp) {
                     baseUrl = service.baseUrl,
                     apiKey = apiKey,
                     model = config.model,
-                    question = text,
+                    question = queryQuestion,
                     history = history,
                     previous = previous,
-                    selection = selection,
+                    selection = currentSelection,
                     onCard = { collected.put(it) },
                     onCarry = { latest -> carry = latest },
-                    onChoice = { latest -> choice = latest },
+                    onChoice = { latest ->
+                        // 连续澄清时，已经点选的账户或商户不能被下一张澄清卡丢掉。
+                        if (latest.optString("field") != "advice") {
+                            currentSelection?.optJSONObject("filters")?.let { latest.put("confirmedFilters", it) }
+                        }
+                        choice = latest
+                    },
                 )
             } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
                 // 总预算超时也走失败态，否则轮次会一直停在运行中。
@@ -86,6 +97,8 @@ class AssistantController(private val app: LedgerApp) {
             }
             sessions.finishTurn(sessionId, index, JSONObject()
                 .put("question", text)
+                // 用户的补充短句照常展示，后续澄清仍使用最初的查询问句。
+                .apply { if (queryQuestion != text) put("queryQuestion", queryQuestion) }
                 .put("state", state)
                 .put("status", result.status)
                 .put("cards", collected)
@@ -109,16 +122,65 @@ class AssistantController(private val app: LedgerApp) {
         query.reportRecords(detail, category, beforeAt, beforeId)
 
     /** 用户在澄清卡上点了候选：用原问句加选定条件重跑一轮。 */
-    fun choose(sessionId: String, field: String, value: String): String? {
-        if (field !in setOf("merchant", "account")) return "不支持的澄清字段"
+    @Synchronized fun choose(sessionId: String, field: String, value: String, turnIndex: Int = -1): String? {
         val session = sessions.load(sessionId) ?: return "会话不存在"
-        val turns = session.optJSONArray("turns") ?: return "没有可澄清的问题"
-        val question = (turns.length() - 1 downTo 0).asSequence()
-            .mapNotNull { turns.optJSONObject(it) }
-            .firstOrNull { it.optJSONObject("choice") != null }
-            ?.optString("question")?.takeIf { it.isNotBlank() }
-            ?: return "没有可澄清的问题"
-        return ask(sessionId, question, JSONObject().put("filters", JSONObject().put(field, value)))
+        val latestIndex = (session.optJSONArray("turns")?.length() ?: 0) - 1
+        // 授权按钮必须指向它展示时的轮次；旧页面晚到的点击不能接受另一条新提议。
+        if (turnIndex != latestIndex && (turnIndex >= 0 || field in setOf("advice", "comparison"))) return "这个选择已失效，请重新提问"
+        val last = lastTurn(session) ?: return "没有可澄清的问题"
+        val choice = last.optJSONObject("choice") ?: return "这个选择已失效，请重新提问"
+        val candidates = choice.optJSONArray("candidates") ?: return "没有可选条件"
+        if (last.optString("state") != "completed" || choice.optString("field") != field ||
+            (0 until candidates.length()).none { candidates.optString(it) == value }) return "这个选择已失效，请重新提问"
+        val selected = choiceSelection(choice, value) ?: return "不支持的澄清字段"
+        val question = if (field == "advice") value else clarificationQuestion(last)
+        return ask(sessionId, question, selected)
+    }
+
+    private fun clarificationQuestion(turn: JSONObject): String =
+        turn.optString("queryQuestion").ifBlank { turn.optString("question") }
+
+    private fun lastTurn(session: JSONObject): JSONObject? = session.optJSONArray("turns")?.let {
+        it.optJSONObject(it.length() - 1)
+    }
+
+    private fun choiceSelection(choice: JSONObject, value: String): JSONObject? = when (val field = choice.optString("field")) {
+        "merchant", "account" -> JSONObject().apply {
+            val confirmed = choice.optJSONObject("confirmedFilters")
+            val filters = if (confirmed == null) JSONObject() else JSONObject(confirmed.toString())
+            put("filters", filters.put(field, value))
+            choice.optString("comparison").takeIf(String::isNotBlank)?.let { put("comparison", it) }
+        }
+        "comparison" -> JSONObject().put("comparison", value)
+        "advice" -> choice.optJSONObject("evidence")?.let {
+            JSONObject().put("advice", value).put("adviceEvidence", JSONObject(it.toString()))
+        }
+        else -> null
+    }
+
+    private fun replySelection(session: JSONObject, text: String): JSONObject? {
+        val last = lastTurn(session)?.takeIf { it.optString("state") == "completed" } ?: return null
+        val choice = last.optJSONObject("choice") ?: return null
+        val reply = text.trim().trimEnd('。', '！', '!', '？', '?')
+        return when (choice.optString("field")) {
+            "advice" -> {
+                val value = when (reply) {
+                    "想听建议", "想听", "好的", "好", "可以", "同意", "要", "要建议" -> "想听建议"
+                    "只看事实", "不用", "不用了", "不需要", "不要", "拒绝" -> "只看事实"
+                    else -> return null
+                }
+                choiceSelection(choice, value)
+            }
+            "comparison" -> {
+                val value = when (reply) {
+                    "本月至今与上月同期", "和上个月比", "和上月比", "上个月", "上月" -> "本月至今与上月同期"
+                    "本月至今与前三个月同期月均", "和前三个月同期月均比" -> "本月至今与前三个月同期月均"
+                    else -> return null
+                }
+                choiceSelection(choice, value)
+            }
+            else -> null
+        }
     }
 
     /** 取消后本轮标记为已中断，晚到结果不会写回。 */

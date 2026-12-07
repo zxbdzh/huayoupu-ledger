@@ -29,12 +29,16 @@ object AssistantOutbound {
     private val MESSAGE_KEYS = setOf("role", "content", "tool_calls", "tool_call_id")
 
     private val toolStatuses = setOf("ok", "no_match", "needs_clarification", "invalid_filter", "unsupported", "unavailable")
+    private val categoryHint = "分类不存在，可用一级分类：" +
+        (net.ankio.ledger.data.CategoryCatalog.expense + net.ankio.ledger.data.CategoryCatalog.income)
+            .joinToString("、") { it.name }
 
     fun request(
         model: String,
         request: LlmRequest,
         declarations: List<com.google.adk.kt.types.FunctionDeclaration>,
         stream: Boolean = false,
+        requiredMetric: String = "amount",
     ): JSONObject {
         val body = JSONObject().put("model", model).put("temperature", 0)
         val messages = JSONArray()
@@ -48,7 +52,7 @@ object AssistantOutbound {
             // 并行工具调用会被 ADK 合并进同一条消息；必须逐个回成 tool 消息，
             // 否则有一个 tool_call 没有对应结果，真实模型会认为没查到而反复重试。
             val results = content.parts.mapNotNull { it.functionResponse }
-            if (results.isEmpty()) messages.put(message(content)) else results.forEach { messages.put(toolMessage(it)) }
+            if (results.isEmpty()) messages.put(message(content)) else results.forEach { messages.put(toolMessage(it, requiredMetric)) }
         }
         body.put("messages", messages)
         val tools = JSONArray()
@@ -82,25 +86,45 @@ object AssistantOutbound {
         }
     }
 
-    /** 每个工具调用单独回一条 tool 消息；出站前重建载荷，不直接序列化 ADK 的响应。 */
-    private fun toolMessage(result: com.google.adk.kt.types.FunctionResponse): JSONObject {
-        val card = (result.response["summary"] as? Map<*, *>)?.let { JSONObject(it) }
+    /** 每条工具结果重新投影：过滤额外字段，并在统计方向已知时只保留对应金额或笔数。 */
+    private fun toolMessage(result: com.google.adk.kt.types.FunctionResponse, requiredMetric: String): JSONObject {
+        val summary = (result.response["summary"] as? Map<*, *>)?.let(::JSONObject)
+        val card = if (result.name == "ledger_summary" && summary != null) {
+            JSONObject(summary.toString()).apply {
+                // 汇总方向只从本机筛选条件取得，不能信任模型请求中的模糊方向。
+                val detail = result.response["detail"] as? Map<*, *>
+                if (detail?.get("direction") is String) put("direction", detail["direction"])
+            }
+        } else summary
+        // 回放沿用本轮的本机口径，不信任工具响应或模型参数扩大发送范围。
         val payload = toolPayload(
             result.name, result.response["status"] as? String, card,
-            result.response["message"] as? String,
+            result.response["message"] as? String, requiredMetric,
         )
-        return JSONObject().put("role", "tool").put("tool_call_id", result.id ?: result.name)
+        val id = result.id ?: result.name
+        return JSONObject().put("role", "tool").put("tool_call_id", id)
             .put("content", JSONObject(payload).toString())
     }
 
     /** 仅允许各工具对应的统计字段。分组按原顺序匿名发送，名称及筛选条件留在手机。 */
-    internal fun toolPayload(tool: String, status: String?, card: JSONObject?, message: String? = null): Map<String, Any> {
+    internal fun toolPayload(
+        tool: String,
+        status: String?,
+        card: JSONObject?,
+        message: String? = null,
+        requiredMetric: String = "amount",
+    ): Map<String, Any> {
         val safeStatus = status?.takeIf { it in toolStatuses } ?: "unavailable"
         val payload = mutableMapOf<String, Any>("status" to safeStatus)
-        // 条件无效或未命中时把本机提示回给模型，模型才知道该改哪个参数；提示只含用户输入词
-        // 和内置分类名，不含账本记录。澄清候选含真实商户，仍只回状态。
+        // 失败提示可能回显敏感筛选词；只发送可信的通用规则提示，不转发原始错误文字。
         if (safeStatus in setOf("invalid_filter", "no_match", "unavailable")) {
-            message?.trim()?.takeIf { it.isNotEmpty() }?.let { payload["message"] = it.take(200) }
+            val safeMessage = when {
+                safeStatus == "unavailable" -> "本地查询暂时不可用"
+                safeStatus == "no_match" -> "没有找到符合条件的记录，请检查筛选条件"
+                safeStatus == "invalid_filter" && message?.contains("可用一级分类") == true -> categoryHint
+                else -> "查询条件无效，请检查日期、金额、分类或关键词"
+            }
+            payload["message"] = safeMessage
         }
         if (safeStatus != "ok" || card == null) return payload
         val kind = card.opt("kind") as? String ?: return payload
@@ -112,37 +136,96 @@ object AssistantOutbound {
             else -> return payload
         }
         if (kind !in expected) return payload
+        // 用户明确两种指标都不要时，本轮不发送任何统计字段。
+        if (requiredMetric == "none") return payload
+        // 结余只由 summary/trend 承载；排行、对比、月报都是收支金额，不能拿来冒充结余。
+        if (requiredMetric == "balance" && kind != "summary" && kind != "trend") return payload
+        // 本机算出的对比口径与用户请求不一致时不放行，不能用金额结果顶替笔数。
+        if (kind == "compare" && requiredMetric in setOf("amount", "count") &&
+            card.optString("metric", "amount") != requiredMetric
+        ) return payload
+        if (kind == "summary") {
+            val direction = card.optString("direction")
+            if (requiredMetric == "balance") {
+                // 结余必须来自未限制收支方向的本机统计，不能把上一轮支出结果冒充结余。
+                if (direction in setOf("EXPENSE", "INCOME")) return payload
+            } else if (direction !in setOf("EXPENSE", "INCOME")) return payload
+        }
         val summary = buildMap<String, Any> {
             put("kind", kind)
             putAll(dates(card, "from", "through"))
             putEnum(card, "direction", "INCOME", "EXPENSE")
             when (kind) {
                 "summary" -> {
-                    putEnum(card, "metric", "amount", "count", "both")
-                    card.optJSONObject("totals")?.let {
-                        put("totals", numbers(it, "income", "expense", "balance", "incomeCount", "expenseCount"))
+                    val metric = requiredMetric.takeIf { it in setOf("amount", "count", "both", "balance") } ?: "amount"
+                    when (metric) {
+                        "balance" -> {
+                            put("metric", "balance")
+                            card.optJSONObject("totals")?.let { totals -> put("totals", numbers(totals, "balance")) }
+                        }
+                        else -> {
+                            val direction = card.optString("direction")
+                            if (direction !in setOf("EXPENSE", "INCOME")) return@buildMap
+                            put("direction", direction)
+                            val keys = when (metric) {
+                                "count" -> listOf(if (direction == "INCOME") "incomeCount" else "expenseCount")
+                                "both" -> listOf(
+                                    if (direction == "INCOME") "income" else "expense",
+                                    if (direction == "INCOME") "incomeCount" else "expenseCount",
+                                )
+                                else -> listOf(if (direction == "INCOME") "income" else "expense")
+                            }
+                            put("metric", metric)
+                            card.optJSONObject("totals")?.let { totals -> put("totals", numbers(totals, *keys.toTypedArray())) }
+                        }
                     }
                 }
                 "breakdown" -> {
                     putEnum(card, "groupBy", "merchant", "category")
-                    put("rows", items(card, "rows", 10) { numbers(it, "amount", "count") })
+                    put("rows", items(card, "rows", 10) { row ->
+                        if (requiredMetric == "count") numbers(row, "count")
+                        else if (requiredMetric == "both") numbers(row, "amount", "count")
+                        else numbers(row, "amount")
+                    })
                 }
-                "compare", "report" -> {
+                "compare" -> {
                     putAll(numbers(card, "current", "base", "delta", "ratio"))
                     putEnum(card, "trend", "higher", "lower", "flat")
-                    if (kind == "compare") {
-                        putEnum(card, "metric", "amount", "count")
-                        putAll(dates(card, "baseFrom", "baseThrough"))
+                    putEnum(card, "metric", "amount", "count")
+                    putAll(dates(card, "baseFrom", "baseThrough"))
+                }
+                "report" -> {
+                    if (requiredMetric == "count") {
+                        // 月报的基期和分类排行按金额计算，不能拿来解释本期总笔数。
+                        put("metric", "count")
+                        putAll(numbers(card, "count"))
                     } else {
-                        putAll(numbers(card, "count", "previousDelta"))
+                        putAll(numbers(card, "current", "base", "delta", "ratio", "previousDelta"))
+                        putEnum(card, "trend", "higher", "lower", "flat")
+                        if (requiredMetric == "both") putAll(numbers(card, "count"))
                         put("basePeriods", items(card, "basePeriods", 3) { dates(it, "from", "through") })
-                        put("rows", items(card, "rows", 3) { numbers(it, "amount", "count", "delta") })
+                        put("rows", items(card, "rows", 3) { row ->
+                            if (requiredMetric == "both") numbers(row, "amount", "count", "delta")
+                            else numbers(row, "amount", "delta")
+                        })
                     }
                 }
                 "trend" -> {
                     putEnum(card, "groupBy", "week", "month")
+                    val balance = requiredMetric == "balance"
+                    if (balance) put("metric", "balance")
                     put("series", items(card, "series", 200) {
-                        dates(it, "from", "through") + numbers(it, "income", "expense", "incomeCount", "expenseCount")
+                        dates(it, "from", "through") + when {
+                            // 只问结余时每期只给本机算好的净额；回放时卡片已只剩净额，直接沿用。
+                            balance -> {
+                                val existing = it.opt("balance")
+                                if (existing is Number) mapOf("balance" to existing)
+                                else mapOf("balance" to (it.optLong("income", 0L) - it.optLong("expense", 0L)))
+                            }
+                            requiredMetric == "count" -> numbers(it, "incomeCount", "expenseCount")
+                            requiredMetric == "both" -> numbers(it, "income", "expense", "incomeCount", "expenseCount")
+                            else -> numbers(it, "income", "expense")
+                        }
                     })
                 }
             }
@@ -214,11 +297,12 @@ object AssistantOutbound {
         }
     }
 
+    /** 上游错误可能回显请求，不能进入 ADK 事件或日志。 */
+    fun serviceError(): LlmResponse = LlmResponse.builder().errorMessage("模型服务返回错误").build()
+
     /** 把 OpenAI 兼容响应转成 ADK 的 LlmResponse；工具调用与文本都走 Part。 */
     fun response(raw: JSONObject): LlmResponse {
-        raw.optJSONObject("error")?.let { error ->
-            return LlmResponse.builder().errorMessage(error.optString("message", "模型服务返回错误")).build()
-        }
+        if (raw.has("error")) return serviceError()
         val message = raw.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
         val parts = mutableListOf<Part>()
         // OpenAI 兼容响应在没有文本时把 content 设为 null，不能当成字符串 "null" 发回去。
@@ -312,10 +396,9 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             coroutineContext.ensureActive()
             val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+            if (code !in 200..299) throw AssistantHttpException(code)
+            val text = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             coroutineContext.ensureActive()
-            if (code !in 200..299) throw AssistantHttpException(code, text.take(200))
             // 服务地址填错时常返回 HTML 错误页，这里给出可照做的提示而不是笼统的中断。
             runCatching { JSONObject(text) }.getOrElse { throw AssistantProtocolException("模型服务返回的不是有效数据") }
         } finally {
@@ -340,10 +423,7 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
         try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
-            if (code !in 200..299) {
-                val text = connection.errorStream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
-                throw AssistantHttpException(code, text.take(200))
-            }
+            if (code !in 200..299) throw AssistantHttpException(code)
             connection.inputStream.bufferedReader().use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -362,10 +442,10 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
 }
 
 /** 保留状态码，界面据此区分认证失败、限流和超时。 */
-class AssistantHttpException(val code: Int, val body: String) : Exception("HTTP $code")
+class AssistantHttpException(val code: Int) : Exception("HTTP $code")
 
 /** 服务在流里返回业务错误（如模型不可用），与 HTTP 状态码无关。 */
-class AssistantServiceException(message: String) : Exception(message)
+class AssistantServiceException : Exception("模型服务返回错误")
 
 /** 返回内容不是可解析的 JSON，通常是服务地址填错或不是 OpenAI 兼容接口。 */
 class AssistantProtocolException(message: String) : Exception(message)

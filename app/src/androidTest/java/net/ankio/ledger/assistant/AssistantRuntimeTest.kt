@@ -28,9 +28,9 @@ class AssistantRuntimeTest {
     private val zone = ZoneId.systemDefault()
     private fun at(day: String) = LocalDate.parse(day).atStartOfDay(zone).toInstant().toEpochMilli()
 
-    private fun row(day: String, amount: Long, merchant: String, note: String = "", category: String = "餐饮") = LedgerRecord(
+    private fun row(day: String, amount: Long, merchant: String, note: String = "", category: String = "餐饮", direction: Direction = Direction.EXPENSE) = LedgerRecord(
         capture = Capture(Source.MANUAL, "runtime-test", "", at(day)),
-        bill = ParsedBill(amount, Direction.EXPENSE, merchant, category, at(day), null, true, "", true),
+        bill = ParsedBill(amount, direction, merchant, category, at(day), null, true, "", true),
         state = RecordState.POSTED,
         note = note,
     )
@@ -228,13 +228,51 @@ class AssistantRuntimeTest {
         assertEquals("report", cards.single().getString("kind"))
     }
 
+    /** 月报按金额选出的增长分类不能代表全月笔数，出站只保留本期总笔数。 */
+    @Test
+    fun countOnlyMonthlyReportKeepsTotalCountAcrossReplay() = withStore { store ->
+        store.merge(listOf(
+            row("2026-08-02", 1000, "合成小馆"), row("2026-09-02", 1000, "合成小馆"),
+            row("2026-10-02", 1000, "合成小馆"), row("2026-11-02", 1500, "合成小馆"),
+            row("2026-11-03", 2000, "合成公交", category = "交通"),
+        ))
+        val args = """{"period":"this_month","baseline":"recent_three_months"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", args),
+            FakeTransport.toolCall("ledger_compare", args, "call_2"),
+            FakeTransport.text("本月共两笔\n[[cards:report]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-11-30") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "本月支出分析，只看笔数", onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        assertEquals(3500L, cards.single().getLong("current"))
+        assertEquals(2, transport.requests.drop(1).size)
+        transport.requests.drop(1).forEachIndexed { index, request ->
+            val messages = request.getJSONArray("messages")
+            val tools = (0 until messages.length()).map(messages::getJSONObject).filter { it.getString("role") == "tool" }
+            assertEquals(index + 1, tools.size)
+            tools.forEach { tool ->
+                val summary = JSONObject(tool.getString("content")).getJSONObject("summary")
+                assertEquals(setOf("kind", "direction", "from", "through", "metric", "count"), summary.keys().asSequence().toSet())
+                assertEquals("report", summary.getString("kind"))
+                assertEquals("count", summary.getString("metric"))
+                assertEquals(2, summary.getInt("count"))
+            }
+        }
+    }
+
     /** 简单金额可只给最终文字，过程文案和不存在的卡片都不能进入用户界面。 */
     @Test
     fun amountQuestionUsesFinalAnswerAndKeepsCarryWithoutCard() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 1000, "合成外卖", category = "餐饮/外卖"),
             row("2026-11-02", 2000, "合成咖啡", category = "餐饮/咖啡")))
         assertTrue(store.addCategory(net.ankio.ledger.data.CustomCategory("外卖", Direction.EXPENSE, "餐饮")))
-        val args = """{"from":"2026-11-01","through":"2026-11-30","category":"外卖"}"""
+        val args = """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"both","category":"外卖"}"""
         val action = FakeTransport.toolCall("ledger_summary", args).apply {
             getJSONArray("choices").getJSONObject(0).getJSONObject("message").put("content", "马上查查")
         }
@@ -253,7 +291,7 @@ class AssistantRuntimeTest {
         assertEquals("餐饮/外卖", carry?.getString("category"))
         val messages = transport.requests.last().getJSONArray("messages")
         val sent = JSONObject(messages.getJSONObject(messages.length() - 1).getString("content"))
-        assertEquals(1000L, sent.getJSONObject("summary").getJSONObject("totals").getLong("expense"))
+        assertEquals(setOf("expense"), sent.getJSONObject("summary").getJSONObject("totals").keys().asSequence().toSet())
         val parent = query.execute("ledger_summary", JSONObject(args).put("category", "餐饮"), null)
         assertEquals(3000L, parent.getJSONObject("card").getJSONObject("totals").getLong("expense"))
     }
@@ -280,7 +318,142 @@ class AssistantRuntimeTest {
         assertFalse(transport.requests.last().toString().contains("美团酒店"))
     }
 
-    /** 历史回放只带问句与状态，不带上一轮的卡片数字。 */
+    /** 从第一次实际发送的问句取占位符；重试时只能用该占位符查询本机商户。 */
+    @Test
+    fun masksQuestionHistoryAndToolArgumentsBeforeTransport() = withStore { store ->
+        val merchant = "张三私房菜"
+        val note = "样例备注：虚构市云杉路12号"
+        val historyName = "赵六"
+        store.merge(listOf(
+            row("2026-11-02", 7100, merchant, note),
+            row("2026-11-03", 5245, merchant),
+            row("2026-11-04", 7300, merchant, category = "交通"),
+            row("2026-10-12", 9300, merchant),
+            row("2026-11-02", 8300, "合成其他商户", category = "购物"),
+        ))
+        val transport = object : AssistantTransport {
+            val requests = mutableListOf<JSONObject>()
+            val streamed = mutableListOf<JSONObject>()
+            override fun stream(url: String, apiKey: String, body: JSONObject) =
+                kotlinx.coroutines.flow.emptyFlow<JSONObject>().also { streamed += JSONObject(body.toString()) }
+
+            override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                requests += JSONObject(body.toString())
+                val messages = body.getJSONArray("messages")
+                val user = (0 until messages.length()).map(messages::getJSONObject)
+                    .first { it.getString("role") == "user" }.getString("content")
+                val token = Regex("\\[\\[private_[A-Za-z0-9_]+]](?=餐饮)").find(user)!!.value
+                val args = JSONObject().put("period", "last_month").put("merchant", token)
+                    .put("direction", "expense").put("metric", "amount")
+                return when (requests.size) {
+                    1 -> FakeTransport.toolCall("ledger_summary", args.put("category", "合成未知分类").toString())
+                    2 -> FakeTransport.toolCall("ledger_summary", args.put("category", "餐饮").toString(), "call_2")
+                    else -> FakeTransport.text("${token}餐饮合计 123.45 元")
+                }
+            }
+        }
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "上月${merchant}餐饮合计", history = listOf("$historyName 这个月花了多少" to "ok"), onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertEquals("${merchant}餐饮合计 123.45 元", result.explanation)
+        assertEquals(3, transport.requests.size)
+        assertEquals(transport.requests.map { JSONObject(it.toString()).put("stream", true).toString() },
+            transport.streamed.map(JSONObject::toString))
+        val sent = (transport.requests + transport.streamed).joinToString()
+        listOf(merchant, historyName, note, "虚构市云杉路12号", "合成未知分类").forEach {
+            assertFalse("传输包含非必要信息", sent.contains(it))
+        }
+        assertTrue(sent.contains("[[private_"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val toolResults = (0 until messages.length()).map(messages::getJSONObject)
+            .filter { it.getString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+        assertEquals(listOf("invalid_filter", "ok"), toolResults.map { it.getString("status") })
+        val summary = toolResults.last().getJSONObject("summary")
+        assertEquals(setOf("from", "through", "direction", "kind", "metric", "totals"), summary.keys().asSequence().toSet())
+        val totals = summary.getJSONObject("totals")
+        assertEquals(setOf("expense"), totals.keys().asSequence().toSet())
+        assertEquals(12345L, totals.getLong("expense"))
+
+        // 同一合成账本继续查指定一笔；模型拿不到逐笔金额或备注，本机仍保留原始明细。
+        val detailArgs = """{"from":"2026-11-02","through":"2026-11-02","category":"餐饮","limit":1}"""
+        val detailTransport = FakeTransport(listOf(FakeTransport.toolCall("ledger_list", detailArgs)))
+        val query = AssistantQueryService(store, zone)
+        val detail = runBlocking {
+            AssistantRuntime(query, detailTransport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "11月2日那笔餐饮的明细", onCard = {},
+            )
+        }
+        assertEquals("ok", detail.status)
+        assertTrue(detail.explanation.contains(merchant))
+        assertFalse(detail.explanation.contains("{{NAME_"))
+        assertFalse(detail.explanation.contains("合成其他商户"))
+        val detailMessages = detailTransport.requests.last().getJSONArray("messages")
+        val detailTool = JSONObject(detailMessages.getJSONObject(detailMessages.length() - 1).getString("content"))
+        assertEquals("ok", detailTool.getString("status"))
+        assertFalse(detailTool.toString().contains(merchant))
+        assertFalse(detailTool.toString().contains(note))
+        val row = query.execute("ledger_list", JSONObject(detailArgs)).getJSONObject("card").getJSONArray("rows").getJSONObject(0)
+        assertEquals(7100L, row.getLong("amount"))
+        assertEquals(note, row.getString("note"))
+    }
+
+    /** 模型对同轮请求回传的占位符可还原；占位符分片拼接后仍可匹配完整映射。 */
+    @Test
+    fun streamingResponseRestoresSplitPlaceholderFromCurrentRequest() = withStore { store ->
+        val transport = object : AssistantTransport {
+            val requests = mutableListOf<String>()
+            override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject =
+                throw AssertionError("应由流式响应完成")
+            override fun stream(url: String, apiKey: String, body: JSONObject) = kotlinx.coroutines.flow.flow {
+                requests += body.toString()
+                val userContent = body.getJSONArray("messages").let { messages ->
+                    (0 until messages.length()).map { messages.getJSONObject(it) }
+                        .first { it.optString("role") == "user" }.getString("content")
+                }
+                val token = Regex("\\[\\[private_[A-Za-z0-9_]+]]").find(userContent)!!.value
+                token.chunked(10).forEach { part ->
+                    val choice = JSONObject().put("delta", JSONObject().put("content", part))
+                    emit(JSONObject().put("choices", org.json.JSONArray().put(choice)))
+                }
+            }
+        }
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "赵六这个月花了多少", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertEquals("赵六", result.explanation)
+        val sent = transport.requests.single()
+        assertFalse(sent.contains("赵六"))
+        assertTrue(sent.contains("[[private_"))
+    }
+
+    /** 新聊天不能用上一轮随机代次的占位符还原为原值。 */
+    @Test
+    fun oldConversationPlaceholderIsNotRestoredInNewTurn() = withStore { store ->
+        val old = AssistantRedaction()
+        val oldToken = old.mask("钱七")
+        old.close()
+        val transport = FakeTransport(listOf(FakeTransport.text(oldToken)))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "你好", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertFalse(result.explanation.contains("钱七"))
+        assertTrue(result.explanation.contains("未识别的遮盖内容"))
+    }
+
+    /** 历史回放会遮盖用户自由文本；分类与月份等查询线索仍可供模型理解。 */
     @Test
     fun replayHistoryExcludesLedgerNumbers() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 987654, "秘密商户")))
@@ -296,19 +469,536 @@ class AssistantRuntimeTest {
             )
         }
         val sent = transport.requests.single().toString()
+        assertTrue(sent.contains("private_"))
         assertTrue(sent.contains("这个月花了多少"))
         assertTrue(sent.contains("那上个月呢"))
         assertFalse(sent.contains("987654"))
+        assertFalse(sent.contains("合成外卖"))
+    }
+
+    /** 旧问题仅保留追问线索，金额和日期不会随新一轮请求明文出站。 */
+    @Test
+    fun replayHistoryMasksOldAmountsAndDatesButKeepsFollowUpClues() = withStore { store ->
+        val transport = FakeTransport(listOf(FakeTransport.text("好的")))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1",
+                apiKey = "test-key",
+                model = "test-model",
+                question = "那上个月呢",
+                history = listOf("2026-10-12 这个月餐饮花了 9876.54 元" to "ok"),
+                onCard = {},
+            )
+        }
+        val sent = transport.requests.single().toString()
+        assertTrue(sent.contains("这个月餐饮花了"))
+        assertTrue(sent.contains("那上个月呢"))
+        listOf("2026-10-12", "9876.54", "987654").forEach { assertFalse(sent.contains(it)) }
+        assertTrue(sent.contains("private_"))
+    }
+
+    /** 断言实际用户消息，避免系统提示中同名分类让隐私检查误通过。 */
+    @Test
+    fun historyReplayDoesNotSendCompactOldDateOrChineseSuffixedAmount() = withStore { store ->
+        for (question in listOf("上月餐饮合计", "上月餐饮合计呢", "这个月餐饮合计", "那上个月呢")) {
+            val transport = FakeTransport(listOf(FakeTransport.text("收到")))
+            runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                    question = question, history = listOf("查10-12的交通，超过500元" to "ok"), onCard = {},
+                )
+            }
+            val messages = transport.requests.single().getJSONArray("messages")
+            val user = (0 until messages.length()).map(messages::getJSONObject)
+                .single { it.getString("role") == "user" }.getString("content")
+            assertFalse(user.contains("10-12"))
+            assertFalse(user.contains("500"))
+            assertEquals(question == "那上个月呢", user.contains("交通"))
+            assertEquals(question == "那上个月呢", user.contains("最近对话"))
+            assertTrue(user.contains(question))
+        }
+    }
+
+    /** 新问题不吃旧门槛；明确追问仍继承，当前澄清选择仍有优先级。 */
+    @Test
+    fun onlyFollowUpInheritsPreviousQueryFilters() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成小馆"), row("2026-11-03", 60000, "合成大馆")))
+        val previous = JSONObject().put("period", "this_month").put("amountMin", 50000)
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
+
+        fun expense(question: String, selection: JSONObject? = null): Long {
+            val call = FakeTransport.toolCall(
+                "ledger_summary", """{"period":"last_month","category":"餐饮","direction":"expense"}""",
+            )
+            val transport = FakeTransport(listOf(call, FakeTransport.text("查到了\n[[cards:summary]]")))
+            val cards = mutableListOf<JSONObject>()
+            val result = runBlocking {
+                AssistantRuntime(query, transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test", question = question,
+                    history = listOf("查本月超过500元的餐饮" to "ok"), previous = previous, selection = selection,
+                    onCard = { cards += it },
+                )
+            }
+            assertEquals(question, "ok", result.status)
+            return cards.single().getJSONObject("totals").getLong("expense")
+        }
+
+        assertEquals(61000L, expense("上月餐饮合计"))
+        assertEquals(61000L, expense("上月餐饮合计呢"))
+        assertEquals(60000L, expense("那上个月呢"))
+        // 完整问句只多了句末语气词，不算省略追问：旧金额门槛不能继续生效。
+        assertEquals(61000L, expense("这个月花多了吗"))
+        assertEquals(61000L, expense("这个月花得多吗"))
+        val selection = JSONObject().put("filters", JSONObject().put("merchant", "合成小馆"))
+        assertEquals(1000L, expense("上月合成小馆餐饮合计", selection))
+    }
+
+    /** 追问只回放最近一轮查询；更早的无关主题不随请求发给模型。 */
+    @Test
+    fun followUpReplaySendsOnlyRelevantTurn() = withStore { store ->
+        val transport = FakeTransport(listOf(FakeTransport.text("好的")))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "那上个月呢",
+                history = listOf("今年工资收入合计" to "ok", "本月交通支出合计" to "ok"),
+                onCard = {},
+            )
+        }
+        val messages = transport.requests.single().getJSONArray("messages")
+        val user = (0 until messages.length()).map(messages::getJSONObject)
+            .single { it.getString("role") == "user" }.getString("content")
+        assertTrue(user.contains("本月交通支出合计"))
+        assertFalse(user.contains("今年工资收入合计"))
+        assertTrue(user.contains("那上个月呢"))
+    }
+
+    /** “不要金额”里的“金额”不是金额请求：只问笔数时不能把金额一起发出去。 */
+    @Test
+    fun negatedAmountKeepsCountOnlyProjection() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成外卖"), row("2026-11-03", 2000, "合成咖啡")))
+        val question = "上月支出只看笔数，不要金额"
+        val args = """{"period":"last_month","direction":"expense","metric":"both"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", args),
+            FakeTransport.text("共两笔\n[[cards:summary]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = question, onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        // 本机完整卡片仍保留金额，出站只放行笔数。
+        assertEquals(3000L, cards.single().getJSONObject("totals").getLong("expense"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+        val totals = JSONObject(tool.getString("content")).getJSONObject("summary").getJSONObject("totals")
+        assertEquals(setOf("expenseCount"), totals.keys().asSequence().toSet())
+        assertEquals(2L, totals.getLong("expenseCount"))
+    }
+
+    /** 普通笔数对比：模型漏传 metric 时，本机也必须先按笔数计算，而不是剪掉金额字段冒充。 */
+    @Test
+    fun countComparisonRunsLocallyAsCount() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成本月甲"), row("2026-11-03", 2000, "合成本月乙"),
+            row("2026-10-02", 500, "合成上月"),
+        ))
+        val args = """{"from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31","direction":"expense"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", args),
+            FakeTransport.text("本月比上月多一笔\n[[cards:compare]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "本月和上月比，只看支出笔数", onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        // 本机卡片就是按笔数算出来的对比，模型参数缺失没有让它退回金额。
+        val card = cards.single()
+        assertEquals("count", card.getString("metric"))
+        assertEquals(2L, card.getLong("current"))
+        assertEquals(1L, card.getLong("base"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+        val summary = JSONObject(tool.getString("content")).getJSONObject("summary")
+        assertEquals("count", summary.getString("metric"))
+        assertEquals(2L, summary.getLong("current"))
+        assertEquals(1L, summary.getLong("base"))
+        assertEquals(1L, summary.getLong("delta"))
+        // 笔数对比不产生百分比。
+        assertFalse(summary.has("ratio"))
+    }
+
+    /** 结余走势每期只发送本机算好的净额，首次投影和回放保持一致。 */
+    @Test
+    fun balanceTrendSendsOnlyNetPerBucket() = withStore { store ->
+        store.merge(listOf(
+            row("2026-09-05", 10000, "合成收入", category = "工资", direction = Direction.INCOME),
+            row("2026-09-06", 3000, "合成支出"),
+            row("2026-10-05", 5000, "合成收入", category = "工资", direction = Direction.INCOME),
+            row("2026-10-06", 2000, "合成支出"),
+            row("2026-11-05", 1000, "合成支出"),
+        ))
+        val args = """{"from":"2026-09-01","through":"2026-11-30","groupBy":"month"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", args),
+            FakeTransport.toolCall("ledger_trend", args, "call_2"),
+            FakeTransport.text("结余走势见下"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "最近三个月的结余走势", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        val nets = listOf(7000L, 3000L, -1000L)
+        transport.requests.drop(1).forEach { request ->
+            val messages = request.getJSONArray("messages")
+            val tools = (0 until messages.length()).map(messages::getJSONObject).filter { it.getString("role") == "tool" }
+            assertEquals(if (request === transport.requests[1]) 1 else 2, tools.size)
+            tools.forEach { tool ->
+                val series = JSONObject(tool.getString("content")).getJSONObject("summary").getJSONArray("series")
+                assertEquals(3, series.length())
+                for (i in 0 until series.length()) {
+                    val bucket = series.getJSONObject(i)
+                    assertEquals(setOf("from", "through", "balance"), bucket.keys().asSequence().toSet())
+                    assertEquals(nets[i], bucket.getLong("balance"))
+                }
+            }
+        }
+    }
+
+    /** 追问沿用上一轮口径：省略式追问不重说「结余」也要按结余发送每期净额。 */
+    @Test
+    fun followUpInheritsPreviousMetric() = withStore { store ->
+        store.merge(listOf(
+            row("2026-09-05", 10000, "合成收入", category = "工资", direction = Direction.INCOME),
+            row("2026-09-06", 3000, "合成支出"),
+            row("2026-10-05", 5000, "合成收入", category = "工资", direction = Direction.INCOME),
+            row("2026-10-06", 2000, "合成支出"),
+            row("2026-11-05", 1000, "合成支出"),
+        ))
+        // 固定时钟：last_month 必须落在账本有数据的 11 月，否则换年后测试会因无账单失败。
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
+        var carry: JSONObject? = null
+        // 第一轮：结余走势，口径要随 carry 一起保存。
+        runBlocking {
+            AssistantRuntime(query, FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_trend", """{"from":"2026-09-01","through":"2026-11-30","groupBy":"month"}"""),
+                FakeTransport.text("结余走势见下"),
+            ))).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "最近三个月的结余走势", onCard = {}, onCarry = { carry = it },
+            )
+        }
+        assertEquals("balance", carry?.optString("metric"))
+
+        // 第二轮：追问不重说口径，仍按结余只发每期净额。
+        val followUp = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", """{"period":"last_month","groupBy":"month"}"""),
+            FakeTransport.text("上月结余见下"),
+        ))
+        runBlocking {
+            AssistantRuntime(query, followUp).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "上月多少呢", previous = carry, onCard = {},
+            )
+        }
+        val messages = followUp.requests.last().getJSONArray("messages")
+        val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+        val series = JSONObject(tool.getString("content")).getJSONObject("summary").getJSONArray("series")
+        assertTrue(series.length() > 0)
+        for (i in 0 until series.length()) {
+            assertEquals(setOf("from", "through", "balance"), series.getJSONObject(i).keys().asSequence().toSet())
+        }
+    }
+
+    /** 追问沿用笔数口径时，模型给出的合法 metric 不能被本机改回金额。 */
+    @Test
+    fun followUpKeepsModelCountMetric() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成本月甲"), row("2026-11-03", 2000, "合成本月乙"),
+            row("2026-10-02", 500, "合成上月"),
+        ))
+        val previous = JSONObject().put("metric", "count")
+            .put("from", "2026-11-01").put("through", "2026-11-30")
+        val args = """{"from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31","direction":"expense","metric":"count"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", args),
+            FakeTransport.text("本月比上月多一笔\n[[cards:compare]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "那上个月呢", previous = previous, onCard = { cards += it },
+            )
+        }
+        // 卡片的 metric 和数值都是笔数口径；修复前会被强制改回金额（3000/500）。
+        assertEquals("count", cards.single().getString("metric"))
+        assertEquals(2L, cards.single().getLong("current"))
+        assertEquals(1L, cards.single().getLong("base"))
+    }
+
+    /** 同义的否定说法也要按笔数出站，不能因为只枚举了固定短语就把金额一起发出去。 */
+    @Test
+    fun synonymNegationKeepsCountOnlyProjection() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成外卖"), row("2026-11-03", 2000, "合成咖啡")))
+        // 否定词在指标词前后都要认；「类别」里的「别」不能被当成否定。
+        val questions = listOf(
+            "上个月不要算金额，就说几笔",
+            "上个月金额不用算了，就说几笔",
+            "上个月金额不看，就说几笔",
+            "上个月金额，不用算了，就说几笔",
+            "上个月别提金额，就说几笔",
+            "上个月金额，别再说了，就看几笔",
+            "上个月金额，别再提了，就看几笔",
+            "上个月金额别给我，就说几笔",
+            "上个月各类别笔数是多少",
+            "上个月按类别看笔数",
+            "上个月分类别统计笔数",
+            // 「类别看」位于「笔数」之后，也不能被后置扫描当成「别看」。
+            "上个月笔数，按类别看",
+        )
+        for (question in questions) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", """{"period":"last_month","direction":"expense","metric":"both"}"""),
+                FakeTransport.text("共两笔\n[[cards:summary]]"),
+            ))
+            runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                    question = question, onCard = {},
+                )
+            }
+            val messages = transport.requests.last().getJSONArray("messages")
+            val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+            val totals = JSONObject(tool.getString("content")).getJSONObject("summary").getJSONObject("totals")
+            assertEquals(question, setOf("expenseCount"), totals.keys().asSequence().toSet())
+        }
+    }
+
+    /** 两种指标都被明确排除时，本轮不发送任何统计字段，不能默认回落成 both。 */
+    @Test
+    fun bothMetricsExcludedSendsNoStats() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成外卖"), row("2026-11-03", 2000, "合成咖啡")))
+        for (question in listOf("上个月金额和笔数都不要", "上个月不要金额，也不要笔数")) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", """{"period":"last_month","direction":"expense","metric":"both"}"""),
+                FakeTransport.text("已按你的要求不统计\n[[cards:none]]"),
+            ))
+            runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                    question = question, onCard = {},
+                )
+            }
+            val messages = transport.requests.last().getJSONArray("messages")
+            val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+            val content = JSONObject(tool.getString("content"))
+            assertEquals(question, "ok", content.getString("status"))
+            assertFalse(question, content.has("summary"))
+        }
+    }
+
+    /** 否定只约束它指向的指标，分类排除不能改变实际发送的统计口径。 */
+    @Test
+    fun metricDenialOnlySuppressesItsTarget() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成外卖"),
+            row("2026-11-03", 2000, "合成咖啡"),
+            row("2026-11-04", 4000, "合成出行", category = "交通"),
+        ))
+        val cases = listOf(
+            Triple("上个月金额和笔数全都不要", """{"period":"last_month","direction":"expense","metric":"both"}""", emptySet<String>()),
+            Triple("上个月看笔数，不要算金额", """{"period":"last_month","direction":"expense","metric":"both"}""", setOf("expenseCount")),
+            Triple("上个月笔数，不看交通", """{"period":"last_month","direction":"expense","metric":"both","exclude":["交通"]}""", setOf("expenseCount")),
+            Triple("上个月不要结余，只看支出金额", """{"period":"last_month","direction":"expense","metric":"amount"}""", setOf("expense")),
+            Triple("上个月不要金额和结余", """{"period":"last_month","direction":"expense","metric":"both"}""", emptySet()),
+            Triple("上个月不要结余和金额，只看笔数", """{"period":"last_month","direction":"expense","metric":"both"}""", setOf("expenseCount")),
+            Triple("上个月不要金额、笔数和结余", """{"period":"last_month","direction":"expense","metric":"both"}""", emptySet()),
+            Triple("上个月不要金额，只看结余", """{"period":"last_month","direction":"expense","metric":"both"}""", setOf("balance")),
+        )
+        for ((question, arguments, fields) in cases) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", arguments),
+                FakeTransport.text("已查询\n[[cards:none]]"),
+            ))
+            runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                    question = question, onCard = {},
+                )
+            }
+            val messages = transport.requests.last().getJSONArray("messages")
+            val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+            val payload = JSONObject(tool.getString("content"))
+            assertEquals(question, "ok", payload.getString("status"))
+            val summary = payload.optJSONObject("summary")
+            assertEquals(question, fields, summary?.getJSONObject("totals")?.keys()?.asSequence()?.toSet().orEmpty())
+            assertEquals(question, fields.isNotEmpty(), summary != null)
+        }
+    }
+
+    /** 完整问句带「呢」也不回放历史，旧金额门槛不能继续生效。 */
+    @Test
+    fun fullQuestionWithParticleDoesNotReplayHistory() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成小馆"), row("2026-11-03", 60000, "合成大馆")))
+        val transport = FakeTransport(listOf(FakeTransport.text("这个月花了 610 元")))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "这个月花了多少呢",
+                history = listOf("上月餐饮合计" to "ok"),
+                previous = JSONObject().put("amountMin", 50000),
+                onCard = {},
+            )
+        }
+        val messages = transport.requests.single().getJSONArray("messages")
+        val user = (0 until messages.length()).map(messages::getJSONObject)
+            .single { it.getString("role") == "user" }.getString("content")
+        assertFalse(user.contains("最近对话"))
+        assertTrue(user.contains("这个月花了多少呢"))
+    }
+
+    /** 结余追问时模型改用排行，也不能把收支金额发出去。 */
+    @Test
+    fun balanceFollowUpDoesNotLeakBreakdownAmounts() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成外卖"), row("2026-11-03", 2000, "合成咖啡")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_breakdown", """{"period":"last_month","groupBy":"category"}"""),
+            FakeTransport.text("上月结余见下\n[[cards:none]]"),
+        ))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "那上月呢", previous = JSONObject().put("metric", "balance"), onCard = {},
+            )
+        }
+        val messages = transport.requests.last().getJSONArray("messages")
+        val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+        assertFalse(JSONObject(tool.getString("content")).has("summary"))
+    }
+
+    /** 月报口径的例外不能因为同时给了自定义基期而绕过继承的笔数口径。 */
+    @Test
+    fun compareKeepsInheritedCountEvenWithBaselineAndBase() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成本月甲"), row("2026-11-03", 2000, "合成本月乙"),
+            row("2026-10-02", 500, "合成上月"),
+        ))
+        val args = """{"from":"2026-11-01","through":"2026-11-30","baseFrom":"2026-10-01","baseThrough":"2026-10-31","direction":"expense","metric":"amount","baseline":"recent_three_months"}"""
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_compare", args),
+            FakeTransport.text("上月对比见下\n[[cards:compare]]"),
+        ))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "那上个月呢", previous = JSONObject().put("metric", "count"), onCard = {},
+            )
+        }
+        val messages = transport.requests.last().getJSONArray("messages")
+        val tool = (0 until messages.length()).map(messages::getJSONObject).single { it.getString("role") == "tool" }
+        val summary = JSONObject(tool.getString("content")).getJSONObject("summary")
+        // 带自定义基期时不是月报，仍按继承的笔数口径计算和发送。
+        assertEquals("count", summary.getString("metric"))
+        assertEquals(2L, summary.getLong("current"))
+    }
+
+    /** 结余不沿用历史、模型参数或澄清选择中的单一收支方向，其余筛选不变。 */
+    @Test
+    fun balanceQuestionClearsEveryDirectionSource() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成支出"),
+            row("2026-11-03", 5000, "合成收入", category = "工资", direction = Direction.INCOME),
+        ))
+        val previous = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30").put("direction", "EXPENSE")
+        val selection = JSONObject().put("filters", JSONObject().put("direction", "expense"))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", """{"period":"last_month","direction":"expense"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"last_month"}""", "call_2"),
+            FakeTransport.text("查到了"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }, transport).run(
+                baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                question = "那上月结余是多少", previous = previous, selection = selection, onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        transport.requests.drop(1).forEach { request ->
+            val messages = request.getJSONArray("messages")
+            (0 until messages.length()).map(messages::getJSONObject).filter { it.getString("role") == "tool" }.forEach { tool ->
+                val summary = JSONObject(tool.getString("content")).getJSONObject("summary")
+                assertFalse(summary.has("direction"))
+                val totals = summary.getJSONObject("totals")
+                assertEquals(setOf("balance"), totals.keys().asSequence().toSet())
+                assertEquals(4000L, totals.getLong("balance"))
+            }
+        }
+        // 不能修改调用者保存的条件副本，下一轮可能仍需原方向。
+        assertEquals("EXPENSE", previous.getString("direction"))
+        assertEquals("expense", selection.getJSONObject("filters").getString("direction"))
+    }
+
+    /** 同时问金额和笔数时保留两项；只问多少笔、支出笔数时不得顺带金额。 */
+    @Test
+    fun requestedMetricCombinationsSurviveRepeatedReplay() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 1000, "合成外卖"), row("2026-11-03", 2000, "合成咖啡")))
+        val args = """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"both"}"""
+        val questions = listOf(
+            "上月餐饮花了多少钱、一共几笔" to setOf("expense", "expenseCount"),
+            "上月餐饮金额和多少笔" to setOf("expense", "expenseCount"),
+            "上月餐饮多少笔" to setOf("expenseCount"),
+            "上月支出笔数" to setOf("expenseCount"),
+        )
+        for ((question, expected) in questions) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", args),
+                FakeTransport.toolCall("ledger_summary", args, "call_2"),
+                FakeTransport.text("查到了"),
+            ))
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test", question = question, onCard = {},
+                )
+            }
+            assertEquals(question, "ok", result.status)
+            assertEquals(3, transport.requests.size)
+            transport.requests.drop(1).forEach { request ->
+                val messages = request.getJSONArray("messages")
+                (0 until messages.length()).map(messages::getJSONObject).filter { it.getString("role") == "tool" }.forEach { tool ->
+                    val totals = JSONObject(tool.getString("content")).getJSONObject("summary").getJSONObject("totals")
+                    assertEquals(question, expected, totals.keys().asSequence().toSet())
+                    assertEquals(2L, totals.getLong("expenseCount"))
+                    if ("expense" in expected) assertEquals(3000L, totals.getLong("expense"))
+                }
+            }
+        }
     }
 
     /** 解释生成失败时，已产出的卡片仍然可用。 */
     @Test
     fun explanationFailureKeepsCard() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 4500, "商户A")))
-        val transport = FakeTransport(listOf(
+        val complete = FakeTransport(listOf(
             FakeTransport.toolCall("ledger_summary", """{"from":"2026-11-01","through":"2026-11-30"}"""),
-            FakeTransport.error("rate limited"),
         ))
+        val transport = object : AssistantTransport by complete {
+            var streamCalls = 0
+            override fun stream(url: String, apiKey: String, body: JSONObject) = kotlinx.coroutines.flow.flow {
+                if (++streamCalls == 2) emit(FakeTransport.error("模型错误回显：张三"))
+            }
+        }
         val cards = mutableListOf<JSONObject>()
         val result = runBlocking {
             AssistantRuntime(AssistantQueryService(store, zone), transport).run(
@@ -317,6 +1007,9 @@ class AssistantRuntimeTest {
             )
         }
         assertEquals("failed", result.status)
+        assertEquals(2, transport.streamCalls)
+        assertEquals(1, complete.requests.size)
+        assertFalse(result.error.contains("张三"))
         assertEquals(1, cards.size)
         assertEquals(4500L, cards[0].getJSONObject("totals").getLong("expense"))
     }
@@ -344,14 +1037,110 @@ class AssistantRuntimeTest {
         assertEquals(setOf("ledger_summary", "ledger_breakdown", "ledger_compare", "ledger_trend", "ledger_list"), names.toSet())
     }
 
+    /** 汇总工具即使被请求为两种方向，也不得把非目标方向金额或结余回传。 */
+    @Test
+    fun summaryProjectionRequiresExplicitDirectionAndLimitsMetric() {
+        val card = JSONObject().put("kind", "summary").put("direction", "EXPENSE")
+            .put("metric", "both").put("totals", JSONObject()
+                .put("income", 998877L).put("expense", 12345L).put("balance", 986532L)
+                .put("incomeCount", 77).put("expenseCount", 3))
+        val projected = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card).getValue("summary").toString())
+        assertEquals(setOf("expense"), projected.getJSONObject("totals").keys().asSequence().toSet())
+        val countOnly = JSONObject(card.toString()).put("metric", "count")
+        val countProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", countOnly).getValue("summary").toString())
+        // 模型自选 count 不能改变本轮只问金额的口径。
+        assertEquals(setOf("expense"), countProjection.getJSONObject("totals").keys().asSequence().toSet())
+        val noDirection = JSONObject(card.toString()).apply { remove("direction") }
+        val withoutDirection = AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection)
+        assertFalse(withoutDirection.containsKey("summary"))
+        val constrainedCount = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "count").getValue("summary").toString())
+        assertEquals(setOf("expenseCount"), constrainedCount.getJSONObject("totals").keys().asSequence().toSet())
+        val balanceProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection, requiredMetric = "balance").getValue("summary").toString())
+        assertEquals(setOf("balance"), balanceProjection.getJSONObject("totals").keys().asSequence().toSet())
+        assertEquals("balance", balanceProjection.getString("metric"))
+        assertFalse(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "balance").containsKey("summary"))
+    }
+
+    /** 不同统计工具也要遵守同一口径，不能借分组或趋势多发送笔数。 */
+    @Test
+    fun breakdownAndTrendLimitFieldsToRequestedMetric() {
+        val row = JSONObject().put("name", "合成商户").put("amount", 3000L).put("count", 2)
+        val grouped = JSONObject().put("kind", "breakdown").put("groupBy", "merchant").put("rows", org.json.JSONArray().put(row))
+        val bucket = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
+            .put("income", 9000L).put("expense", 3000L).put("incomeCount", 1).put("expenseCount", 2)
+        val trend = JSONObject().put("kind", "trend").put("groupBy", "month").put("series", org.json.JSONArray().put(bucket))
+        for (metric in listOf("amount", "count", "both")) {
+            val breakdown = JSONObject(AssistantOutbound.toolPayload("ledger_breakdown", "ok", grouped, requiredMetric = metric))
+                .getJSONObject("summary").getJSONArray("rows").getJSONObject(0)
+            val expected = when (metric) {
+                "amount" -> setOf("amount")
+                "count" -> setOf("count")
+                else -> setOf("amount", "count")
+            }
+            assertEquals(expected, breakdown.keys().asSequence().toSet())
+            val series = JSONObject(AssistantOutbound.toolPayload("ledger_trend", "ok", trend, requiredMetric = metric))
+                .getJSONObject("summary").getJSONArray("series").getJSONObject(0)
+            val expectedSeries = setOf("from", "through") + when (metric) {
+                "amount" -> setOf("income", "expense")
+                "count" -> setOf("incomeCount", "expenseCount")
+                else -> setOf("income", "expense", "incomeCount", "expenseCount")
+            }
+            assertEquals(expectedSeries, series.keys().asSequence().toSet())
+        }
+    }
+
+    /** 模型选 both 或省略指标都不能扩大本轮口径；第三次请求也必须沿用同一投影。 */
+    @Test
+    fun summaryRoundMetricSurvivesToolExecutionAndRepeatedReplay() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1000, "合成餐饮甲"), row("2026-11-03", 2000, "合成餐饮乙"),
+            row("2026-11-04", 700, "合成交通", category = "交通"),
+            row("2026-10-04", 9999, "合成上期"),
+            row("2026-11-05", 10000, "合成收入", category = "工资", direction = Direction.INCOME),
+        ))
+        val amountArgs = """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","category":"餐饮"}"""
+        val cases = listOf(
+            Triple("上月餐饮合计", JSONObject(amountArgs).put("metric", "both"), "expense" to 3000L),
+            Triple("上月餐饮合计", JSONObject(amountArgs), "expense" to 3000L),
+            Triple("上月餐饮笔数", JSONObject(amountArgs).put("metric", "both"), "expenseCount" to 2L),
+            Triple("上月结余是多少", JSONObject().put("from", "2026-11-01").put("through", "2026-11-30"), "balance" to 6300L),
+        )
+        for ((question, args, expected) in cases) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_summary", args.toString()),
+                FakeTransport.toolCall("ledger_summary", args.toString(), id = "call_2"),
+                FakeTransport.text("查到了"),
+            ))
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                    baseUrl = "https://example.test/v1", apiKey = "test", model = "test",
+                    question = question, onCard = {},
+                )
+            }
+            assertEquals(question, "ok", result.status)
+            assertEquals(3, transport.requests.size)
+            for (request in transport.requests.drop(1)) {
+                assertFalse(request.toString().contains("requiredMetric"))
+                val messages = request.getJSONArray("messages")
+                val responses = (0 until messages.length()).map(messages::getJSONObject).filter { it.optString("role") == "tool" }
+                assertTrue(responses.isNotEmpty())
+                responses.forEach { response ->
+                    val totals = JSONObject(response.getString("content")).getJSONObject("summary").getJSONObject("totals")
+                    assertEquals(question, setOf(expected.first), totals.keys().asSequence().toSet())
+                    assertEquals(question, expected.second, totals.getLong(expected.first))
+                }
+            }
+        }
+    }
+
     /** 并行工具调用必须逐个回 tool 消息，缺一条真实模型会认为没查到而反复重试。 */
     @Test
     fun parallelToolCallsEachGetResultMessage() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 6600, "秘密商户")))
         val transport = FakeTransport(listOf(
             FakeTransport.toolCalls(
-                "ledger_summary" to """{"from":"2026-11-01","through":"2026-11-30"}""",
-                "ledger_breakdown" to """{"from":"2026-11-01","through":"2026-11-30","groupBy":"category"}""",
+                "ledger_summary" to """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"amount"}""",
+                "ledger_breakdown" to """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","groupBy":"category"}""",
             ),
             FakeTransport.text("已为你查到，结果见下方卡片"),
         ))
@@ -374,7 +1163,7 @@ class AssistantRuntimeTest {
         assertEquals(6600L, summary.getJSONObject("totals").getLong("expense"))
         val breakdown = results.getValue("call_1").getJSONObject("summary")
         assertEquals("category", breakdown.getString("groupBy"))
-        assertEquals(setOf("amount", "count"), breakdown.getJSONArray("rows").getJSONObject(0).keys().asSequence().toSet())
+        assertEquals(setOf("amount"), breakdown.getJSONArray("rows").getJSONObject(0).keys().asSequence().toSet())
         assertFalse(results.toString().contains("秘密商户"))
         assertFalse(results.toString().contains("餐饮"))
         assertFalse(results.toString().contains("detail"))

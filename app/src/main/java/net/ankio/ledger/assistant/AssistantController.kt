@@ -58,7 +58,7 @@ class AssistantController(private val app: LedgerApp) {
         runningSession = sessionId
         job = app.scope.launch {
             val result = try {
-                AssistantRuntime(query, transport).run(
+                AssistantRuntime(query, transport, categories()).run(
                     baseUrl = service.baseUrl,
                     apiKey = apiKey,
                     model = config.model,
@@ -76,8 +76,8 @@ class AssistantController(private val app: LedgerApp) {
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
-                // 原始异常只进日志，页面只看到按类型翻译过的文案，避免暴露传输层术语。
-                android.util.Log.w("Assistant", "查询失败: ${error.javaClass.simpleName}", error)
+                // 服务异常可能回显请求，不记录异常正文或堆栈。
+                android.util.Log.w("Assistant", "查询失败: ${error.javaClass.simpleName}")
                 AssistantResult(status = "failed", error = failureText(error), detail = diagnostic(error))
             }
             val state = when {
@@ -131,7 +131,7 @@ class AssistantController(private val app: LedgerApp) {
         sessions.finishTurn(sessionId, turns.length() - 1, JSONObject(last.toString()).put("state", "interrupted"))
     }
 
-    /** 把底层异常翻译成用户能照着处理的一句话；细节仍只进日志。 */
+    /** 把底层异常翻译成用户能照着处理的一句话，不回显上游正文。 */
     private fun failureText(error: Exception): String = when (error) {
         is AssistantHttpException -> when (error.code) {
             401, 403 -> "模型服务拒绝访问，请检查 API Key"
@@ -141,7 +141,7 @@ class AssistantController(private val app: LedgerApp) {
             in 500..599 -> "模型服务暂时不可用，稍后再试"
             else -> "模型服务返回错误（HTTP ${error.code}）"
         }
-        is AssistantServiceException -> "模型服务返回错误：${error.message?.take(60) ?: ""}"
+        is AssistantServiceException -> "模型服务返回错误，请稍后重试"
         is AssistantProtocolException -> "返回内容无法识别，请检查 API 地址是否以 /v1 结尾"
         is com.google.adk.kt.agents.LlmCallsLimitExceededException ->
             "查询步骤太多，没能给出结论，换个更具体的问法试试"
@@ -159,29 +159,38 @@ class AssistantController(private val app: LedgerApp) {
         return (error.javaClass.simpleName + if (at.isBlank()) "" else " @ $at").take(80)
     }
 
-    /** 可回放上下文：只保留问句与受控状态。 */
+    /** 可回放上下文：只取最近一轮真正带查询条件的问句，旧主题不随追问发给模型。 */
     private fun history(session: JSONObject): List<Pair<String, String>> {
-        val turns = session.optJSONArray("turns") ?: return emptyList()
-        return (0 until turns.length()).mapNotNull { i ->
-            val turn = turns.optJSONObject(i) ?: return@mapNotNull null
-            if (turn.optString("state") != "completed") return@mapNotNull null
-            turn.optString("question").takeIf { it.isNotBlank() }?.let { it to turn.optString("status", "ok") }
-        }
+        val turn = lastQueryTurn(session) ?: return emptyList()
+        val question = turn.optString("question").takeIf { it.isNotBlank() } ?: return emptyList()
+        return listOf(question to turn.optString("status", "ok"))
     }
 
-    /** 最近一轮保存的继承条件；旧会话没有该字段时回退到卡片里的 carry。 */
-    private fun lastCarry(session: JSONObject): JSONObject? {
+    /** 最近一轮带查询条件的已完成轮次；继承条件和回放问句必须来自同一轮。 */
+    private fun lastQueryTurn(session: JSONObject): JSONObject? {
         val turns = session.optJSONArray("turns") ?: return null
         for (i in turns.length() - 1 downTo 0) {
             val turn = turns.optJSONObject(i) ?: continue
             if (turn.optString("state") != "completed") continue
-            turn.optJSONObject("carry")?.let { return it }
-            val cards = turn.optJSONArray("cards") ?: continue
-            val card = cards.optJSONObject(cards.length() - 1) ?: continue
-            card.optJSONObject("detail")?.optJSONObject("carry")?.let { return it }
+            if (carryOf(turn) != null) return turn
         }
         return null
     }
+
+    /** 最近一轮保存的继承条件；旧会话没有该字段时回退到卡片里的 carry。 */
+    private fun lastCarry(session: JSONObject): JSONObject? = lastQueryTurn(session)?.let(::carryOf)
+
+    private fun carryOf(turn: JSONObject): JSONObject? {
+        turn.optJSONObject("carry")?.let { return it }
+        val cards = turn.optJSONArray("cards") ?: return null
+        val card = cards.optJSONObject(cards.length() - 1) ?: return null
+        return card.optJSONObject("detail")?.optJSONObject("carry")
+    }
+
+    /** 本机全部分类名（含自定义），用于识别追问里是否已经指定了新范围。 */
+    private fun categories(): Set<String> =
+        app.store.categoryNames(net.ankio.ledger.core.Direction.EXPENSE).toSet() +
+            app.store.categoryNames(net.ankio.ledger.core.Direction.INCOME).toSet()
 
     private companion object {
         const val MAX_QUESTION = 500

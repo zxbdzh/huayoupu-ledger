@@ -1117,13 +1117,40 @@ class LedgerWebBridge(private val activity: MainActivity) {
         put("runningSession", app.assistant.runningSession ?: JSONObject.NULL)
         put("testing", app.assistantTesting)
         put("testResult", app.assistantTestResult)
+        put("memory", app.assistant.memory.profile().json())
         put("sessions", org.json.JSONArray(app.assistant.sessions.sessions()))
     }.toString()
+
+    @JavascriptInterface
+    fun assistantShowSession(id: String) {
+        app.assistant.showSession(id)
+    }
+
+    @JavascriptInterface
+    fun assistantSaveMemory(json: String): String = try {
+        checkInput(json.length <= 1024, "偏好内容过长")
+        val body = JSONObject(json)
+        val saved = app.assistant.saveMemory(body.getBoolean("active"), body.getString("name"), body.getString("style"))
+        if (saved) JSONObject().put("ok", true).toString() else failure("偏好保存失败，请重试").toString()
+    } catch (error: IllegalArgumentException) {
+        failure(error.message ?: "偏好内容无效").toString()
+    } catch (_: Exception) {
+        failure("偏好保存失败，请重试").toString()
+    }
+
+    @JavascriptInterface
+    fun assistantForgetMerchant(merchant: String): String = try {
+        checkInput(merchant.length in 1..100, "商户名称无效")
+        if (app.assistant.memory.forget(merchant)) JSONObject().put("ok", true).toString()
+        else failure("移除失败，请重试").toString()
+    } catch (_: Exception) {
+        failure("移除失败，请重试").toString()
+    }
 
     /** 单个会话全文，含历史卡片快照；断网也能读。 */
     @JavascriptInterface
     fun assistantSession(id: String): String = try {
-        app.assistant.sessions.load(id)?.toString() ?: failure("会话不存在").toString()
+        app.assistant.sessionForPage(id)?.toString() ?: failure("会话不存在").toString()
     } catch (error: Exception) {
         failure(error.message ?: "会话读取失败").toString()
     }

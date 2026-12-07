@@ -14,9 +14,42 @@ import org.json.JSONObject
 class AssistantController(private val app: LedgerApp) {
     val settings by lazy { AssistantSettings(app) }
     val sessions by lazy { AssistantSessionStore(app) }
+    internal val memory by lazy { AssistantMemory(app) }
     private val query by lazy { AssistantQueryService(app.store, monthlyLimit = { app.monthlyBudget.cents() }) }
     // 测试可替换为假传输。
     @Volatile var transport: AssistantTransport = HttpAssistantTransport()
+
+    /** 待确认商户只放在内存，切换会话、继续提问或停用偏好即失效。 */
+    private data class HabitOffer(val sessionId: String, val turn: Int, val merchant: String)
+    private var displayedSession: String? = null
+    private var habitOffer: HabitOffer? = null
+    private var habitRequest = 0L
+
+    @Synchronized fun showSession(id: String) {
+        if (displayedSession != id) clearHabitOffer()
+        displayedSession = id
+    }
+
+    @Synchronized fun sessionForPage(id: String): JSONObject? {
+        val session = sessions.load(id) ?: return null
+        val turns = session.optJSONArray("turns") ?: return session
+        val offer = habitOffer?.takeIf { it.sessionId == id && it.turn == turns.length() - 1 } ?: return session
+        turns.optJSONObject(offer.turn)?.takeIf { it.optString("state") == "completed" }?.put("choice",
+            JSONObject().put("field", "habit").put("merchant", offer.merchant).put("candidates", JSONArray(HABIT_CHOICES)),
+        )
+        return session
+    }
+
+    @Synchronized fun saveMemory(active: Boolean, name: String, style: String): Boolean {
+        val saved = memory.save(active, name, style)
+        if (saved && !active) clearHabitOffer()
+        return saved
+    }
+
+    private fun clearHabitOffer() {
+        habitRequest++
+        habitOffer = null
+    }
 
     @Volatile private var job: Job? = null
     @Volatile var runningSession: String? = null
@@ -24,7 +57,8 @@ class AssistantController(private val app: LedgerApp) {
 
     val isRunning: Boolean get() = job?.isActive == true
 
-    fun cancel() {
+    @Synchronized fun cancel() {
+        clearHabitOffer()
         job?.cancel()
         job = null
         runningSession = null
@@ -37,6 +71,18 @@ class AssistantController(private val app: LedgerApp) {
         if (text.isEmpty()) return "请输入问题"
         if (text.length > MAX_QUESTION) return "问题过长"
         if (isRunning) return "正在查询，请稍候"
+        val session = sessions.load(sessionId) ?: return "会话不存在"
+        val profile = memory.profile()
+        clearHabitOffer()
+        val request = habitRequest
+        if (REMEMBERED_MERCHANTS.matches(text.trimEnd('？', '?', '。'))) {
+            val answer = when {
+                !profile.active -> "本机偏好已停用，可以在助手设置中重新启用。"
+                profile.merchants.isEmpty() -> "还没有记住的商户。"
+                else -> "已记住的商户：" + profile.merchants.sorted().joinToString("、")
+            }
+            return finishLocalTurn(sessionId, text, answer)
+        }
         val shared = app.visionSettings
         // 校验和发送使用同一份目的地快照，设置页并发变更时不会把旧授权用于新地址。
         val (config, service, apiKey) = synchronized(shared) {
@@ -44,7 +90,6 @@ class AssistantController(private val app: LedgerApp) {
         }
         if (!settings.allows(config, service.baseUrl, apiKey)) return "请先在设置中开启账本助手并同意发送对话与统计汇总"
         if (apiKey == null) return "API Key 无法读取，请重新填写"
-        val session = sessions.load(sessionId) ?: return "会话不存在"
         // 自由输入的同意也只绑定最后一轮提议；换话题、拒绝或另起会话后不再沿用。
         val currentSelection = selection ?: replySelection(session, text)
         val queryQuestion = if (selection == null && currentSelection?.has("comparison") == true) {
@@ -60,8 +105,11 @@ class AssistantController(private val app: LedgerApp) {
         // 本轮用于作答的查询条件独立于展示，未选卡也能继续追问。
         var carry: JSONObject? = null
         var choice: JSONObject? = null
+        var merchantGroups = emptyList<String>()
+        var merchantDetail: JSONObject? = null
         runningSession = sessionId
         job = app.scope.launch {
+            val runningJob = coroutineContext[Job]
             val result = try {
                 AssistantRuntime(query, transport, categories()).run(
                     baseUrl = service.baseUrl,
@@ -71,6 +119,8 @@ class AssistantController(private val app: LedgerApp) {
                     history = history,
                     previous = previous,
                     selection = currentSelection,
+                    answerStyle = { memory.profile().let { if (it.active) it.style else "" } },
+                    onMerchantGroups = { groups, detail -> merchantGroups = groups; merchantDetail = detail },
                     onCard = { collected.put(it) },
                     onCarry = { latest -> carry = latest },
                     onChoice = { latest ->
@@ -91,27 +141,38 @@ class AssistantController(private val app: LedgerApp) {
                 android.util.Log.w("Assistant", "查询失败: ${error.javaClass.simpleName}")
                 AssistantResult(status = "failed", error = failureText(error), detail = diagnostic(error))
             }
+            // 只从用户本轮看到的商户排行提议，确认前不把候选写进会话或偏好存储。
+            val proposedMerchant = if (result.status == "ok" && choice == null && profile.active &&
+                profile.merchants.size < AssistantMemory.MAX_MERCHANTS && merchantGroups.isNotEmpty()) {
+                val candidates = merchantGroups.filter { it.length <= 100 && it !in profile.merchants }
+                runCatching { merchantDetail?.let { query.frequentMerchant(candidates, it) } }.getOrNull()
+            } else null
             val state = when {
                 result.status == "failed" -> "failed"
                 else -> "completed"
             }
-            sessions.finishTurn(sessionId, index, JSONObject()
-                .put("question", text)
-                // 用户的补充短句照常展示，后续澄清仍使用最初的查询问句。
-                .apply { if (queryQuestion != text) put("queryQuestion", queryQuestion) }
-                .put("state", state)
-                .put("status", result.status)
-                .put("cards", collected)
-                // 追问条件跟着轮次保存，明细不出卡时也能继承。
-                .put("carry", carry ?: JSONObject.NULL)
-                // 澄清候选跟着轮次保存，页面刷新后仍能点选。
-                .put("choice", choice ?: JSONObject.NULL)
-                .put("explanation", result.explanation)
-                .put("error", result.error)
-                .put("errorDetail", result.detail)
-                .put("createdAt", System.currentTimeMillis()))
-            runningSession = null
-            job = null
+            synchronized(this@AssistantController) {
+                // 取消后可能已经启动新一轮，旧任务不能覆盖历史或清除新任务状态。
+                if (job !== runningJob || runningJob?.isCancelled == true) return@launch
+                sessions.finishTurn(sessionId, index, JSONObject()
+                    .put("question", text)
+                    // 用户的补充短句照常展示，后续澄清仍使用最初的查询问句。
+                    .apply { if (queryQuestion != text) put("queryQuestion", queryQuestion) }
+                    .put("state", state)
+                    .put("status", result.status)
+                    .put("cards", collected)
+                    .put("carry", carry ?: JSONObject.NULL)
+                    .put("choice", choice ?: JSONObject.NULL)
+                    .put("explanation", result.explanation)
+                    .put("error", result.error)
+                    .put("errorDetail", result.detail)
+                    .put("createdAt", System.currentTimeMillis()))
+                if (request == habitRequest && proposedMerchant != null && displayedSession == sessionId && memory.profile().active) {
+                    habitOffer = HabitOffer(sessionId, index, proposedMerchant)
+                }
+                runningSession = null
+                job = null
+            }
             app.changed()
         }
         app.changed()
@@ -126,8 +187,18 @@ class AssistantController(private val app: LedgerApp) {
         val session = sessions.load(sessionId) ?: return "会话不存在"
         val latestIndex = (session.optJSONArray("turns")?.length() ?: 0) - 1
         // 授权按钮必须指向它展示时的轮次；旧页面晚到的点击不能接受另一条新提议。
-        if (turnIndex != latestIndex && (turnIndex >= 0 || field in setOf("advice", "comparison"))) return "这个选择已失效，请重新提问"
+        if (turnIndex != latestIndex && (turnIndex >= 0 || field in setOf("advice", "comparison", "habit"))) return "这个选择已失效，请重新提问"
         val last = lastTurn(session) ?: return "没有可澄清的问题"
+        if (field == "habit") {
+            val offer = habitOffer
+            if (isRunning || offer?.sessionId != sessionId || offer.turn != turnIndex ||
+                last.optString("state") != "completed" || value !in HABIT_CHOICES) return "这个选择已失效，请重新提问"
+            val accept = value == HABIT_CHOICES.first()
+            if (accept && !memory.remember(offer.merchant)) return "偏好保存失败，请检查本机偏好设置"
+            clearHabitOffer()
+            val answer = if (accept) "已记住这个商户，可在助手设置中管理。" else "好的，这次不会记住。"
+            return finishLocalTurn(sessionId, value, answer)
+        }
         val choice = last.optJSONObject("choice") ?: return "这个选择已失效，请重新提问"
         val candidates = choice.optJSONArray("candidates") ?: return "没有可选条件"
         if (last.optString("state") != "completed" || choice.optString("field") != field ||
@@ -135,6 +206,16 @@ class AssistantController(private val app: LedgerApp) {
         val selected = choiceSelection(choice, value) ?: return "不支持的澄清字段"
         val question = if (field == "advice") value else clarificationQuestion(last)
         return ask(sessionId, question, selected)
+    }
+
+    private fun finishLocalTurn(sessionId: String, question: String, answer: String): String? {
+        val index = sessions.startTurn(sessionId, question)
+        if (index < 0) return "会话不存在"
+        sessions.finishTurn(sessionId, index, JSONObject().put("question", question)
+            .put("state", "completed").put("status", "ok").put("explanation", answer)
+            .put("createdAt", System.currentTimeMillis()))
+        app.changed()
+        return null
     }
 
     private fun clarificationQuestion(turn: JSONObject): String =
@@ -256,5 +337,7 @@ class AssistantController(private val app: LedgerApp) {
 
     private companion object {
         const val MAX_QUESTION = 500
+        val HABIT_CHOICES = listOf("记住商户", "这次不记")
+        val REMEMBERED_MERCHANTS = Regex("(?:查看|列出)?(?:你)?(?:已经|已)?记住的商户(?:有哪些|是什么)?|你记住了哪些商户")
     }
 }

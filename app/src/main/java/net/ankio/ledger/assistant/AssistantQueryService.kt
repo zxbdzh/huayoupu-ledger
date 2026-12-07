@@ -705,6 +705,33 @@ class AssistantQueryService(
         return rows
     }
 
+    /** 同一商户至少在三个不同日期有实际支出，才值得询问是否记作习惯。 */
+    internal fun frequentMerchant(candidates: List<String>, detail: JSONObject): String? {
+        if (candidates.isEmpty()) return null
+        // 复用本轮最终条件，包括精确账户 ID；近30天只额外收窄，不扩大本轮范围。
+        fun text(key: String) = detail.optString(key).takeIf { !detail.isNull(key) && it.isNotEmpty() }
+        fun words(key: String) = detail.getJSONArray(key).let { array ->
+            (0 until array.length()).map { array.getString(it) }
+        }
+        val through = minOf(LocalDate.parse(detail.getString("through")), today())
+        val from = maxOf(LocalDate.parse(detail.getString("from")), today().minusDays(29))
+        if (from > through || detail.optString("direction") == "INCOME" || detail.optString("state") == "review") return null
+        val f = Filters(from, through, direction = "EXPENSE",
+            category = text("category"), merchant = text("merchant"), keyword = text("keyword"),
+            accountUid = text("accountUid"), amountMin = text("amountMin")?.let(::money),
+            amountMax = text("amountMax")?.let(::money), tags = words("tags"),
+            reimbursement = detail.getString("reimbursement"), refund = text("refund").orEmpty(), exclude = words("exclude"))
+        val (condition, args) = where(f)
+        val day = "strftime('%Y-%m-%d',r.occurred_at/1000,'unixepoch','localtime')"
+        val placeholders = candidates.joinToString(",") { "?" }
+        val amount = ReimbursementStore.statisticalAmountSql()
+        return store.readableDatabase.rawQuery(
+            "SELECT r.merchant FROM records r WHERE $condition AND $amount>0 AND r.merchant IN ($placeholders) " +
+                "GROUP BY r.merchant HAVING COUNT(DISTINCT $day)>=3 ORDER BY COUNT(DISTINCT $day) DESC,r.merchant LIMIT 1",
+            (args + candidates).toTypedArray(),
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }
+
     /** 报告明细与合计共用筛选；点分类只收窄范围，不替换原查询的二级分类。 */
     fun reportRecords(detail: JSONObject, category: String?, beforeAt: Long, beforeId: Long): JSONObject {
         require((beforeAt == 0L && beforeId == 0L) || beforeId > 0)

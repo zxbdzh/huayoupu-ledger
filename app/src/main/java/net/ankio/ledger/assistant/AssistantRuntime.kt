@@ -48,8 +48,17 @@ class AssistantRuntime(
         onCarry: (JSONObject) -> Unit = {},
         /** 条件有多个匹配时回传候选。 */
         onChoice: (JSONObject) -> Unit = {},
+        answerStyle: () -> String = { "" },
+        onMerchantGroups: (List<String>, JSONObject) -> Unit = { _, _ -> },
     ): AssistantResult {
         val intent = question.trim()
+        // 文字处理不授权查账，先于历史继承处理；回复也明确说明本次没有查询。
+        if (TEXT_TASK.containsMatchIn(intent)) {
+            return AssistantResult("ok", "我目前可以查询和解释本机账单，暂不处理词句释义、翻译或改写。这次没有查询账单。要查账时，请直接告诉我时间和范围。")
+        }
+        if (CAPABILITY_QUESTION.matches(intent.trimEnd('？', '?', '。', '！', '!'))) {
+            return AssistantResult("ok", CAPABILITY_ANSWER)
+        }
         // 只忽略句尾礼貌语，避免带额外操作的请求也被当成状态核对。
         val statusIntent = STATUS_POLITE_SUFFIX.replace(intent, "").trimEnd()
         if (WRITE_REQUEST.containsMatchIn(intent) && !READ_STATUS_REQUEST.containsMatchIn(statusIntent) &&
@@ -209,12 +218,19 @@ class AssistantRuntime(
                     }
                 }
             }
+            val intentForMerchantHabit = MERCHANT_HABIT_QUESTION.containsMatchIn(intent)
+            // 只有已查到可用于答复的统计时，才把固定的风格选项交给模型。
+            val canUseStyle = LEDGER_QUESTION.containsMatchIn(question) || intentForMerchantHabit ||
+                (needsContext && previous != null && namesTime(question))
+            val instruction = AssistantPrompt.INSTRUCTION + if (intentForMerchantHabit) {
+                "\n本轮用户询问常去商户，使用 ledger_breakdown 按 merchant 分组，正文末尾用 [[cards:breakdown]]。"
+            } else ""
             val agent = LlmAgent.builder()
                 .name(AGENT_NAME)
-                .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric) {
-                    unsupportedTool = true
-                })
-                .instruction(AssistantPrompt.INSTRUCTION)
+                .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric,
+                    answerStyle = { if (canUseStyle && modelCanAnswer) answerStyle() else "" },
+                ) { unsupportedTool = true })
+                .instruction(instruction)
                 .tools(tools)
                 .build()
             val runner = InMemoryRunner(agent, APP_NAME)
@@ -267,7 +283,18 @@ class AssistantRuntime(
                     } else {
                         val marker = text.lineSequence().lastOrNull()?.trim().orEmpty()
                         val selected = CARD_MARKER.matchEntire(marker)?.groupValues?.get(1)?.split(',')?.map(String::trim).orEmpty()
-                        if ("none" !in selected) selected.distinct().mapNotNull(cards::get).take(MAX_CARDS).forEach(onCard)
+                        val selectedCards = if ("none" in selected) emptyList() else selected.distinct().mapNotNull(cards::get).take(MAX_CARDS)
+                        selectedCards.forEach(onCard)
+                        if (intentForMerchantHabit) {
+                            selectedCards.firstOrNull { it.optString("groupBy") == "merchant" }?.let { card ->
+                                val rows = card.optJSONArray("rows") ?: return@let
+                                val detail = card.optJSONObject("detail") ?: return@let
+                                // 提议依据沿用用户实际看到的日期和筛选，不能借其他账单凑到访日。
+                                onMerchantGroups((0 until rows.length()).mapNotNull { i ->
+                                    rows.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() && it !in GENERIC_MERCHANTS }
+                                }, detail)
+                            }
+                        }
                     }
                     val answer = if (useModelAnswer && !MODEL_MOTIVE_OR_ADVICE.containsMatchIn(explanation)) {
                         explanation
@@ -287,7 +314,7 @@ class AssistantRuntime(
                 if (LEDGER_QUESTION.containsMatchIn(question)) {
                     return AssistantResult("needs_clarification", "这次没查到结果。你想看哪段时间、哪一类账单？")
                 }
-                AssistantResult("ok", "我可以帮你查账。比如，你想看看这个月在吃饭或打车上花了多少吗？")
+                AssistantResult("ok", CAPABILITY_ANSWER)
             } finally {
                 runner.close()
             }
@@ -738,6 +765,16 @@ class AssistantRuntime(
         const val MAX_HISTORY_TURNS = 1
         const val MAX_CARDS = 2
         val COMPARISON_REQUEST = Regex("对比|比较|比上|比\\s*\\d+月|(?:多|少)花.*(?:上月|上个月)|(?:支出|收入).*(?:多了多少|少了多少)")
+        const val CAPABILITY_ANSWER = "我可以帮你查账。比如，你想看看这个月在吃饭或打车上花了多少吗？"
+        val CAPABILITY_QUESTION = Regex("(?:那(?:么)?[，, ]*)?(?:你(?:都|还)?[能会]做(?:什么|啥)|你(?:有什么|有哪些)功能|你是谁|你叫什么(?:名字)?)[呢嘛吗]?")
+        // shortcut: 只识别明确的文字处理请求，避免把商户名里的「翻译」当成指令。
+        val TEXT_TASK = Regex(
+            "^(?:(?:请|帮我|替我|麻烦你|能否|可以)\\s*)*(?:翻译|翻成|改写|润色)" +
+                "|[」』”’\"]\\s*(?:翻译|翻成|译成|改写|润色)" +
+                "|(?:这句话|这句|这段话|这个问题)?\\s*(?:是什么意思|什么意思|怎么理解|如何理解)[？?。！!]*$" +
+                "|^(?:(?:请|帮我)\\s*)?(?:把|将).+(?:翻译成|翻成|译成)(?:英文|英语|中文|日语|韩语|法语|德语|俄语|西班牙语)",
+        )
+        val MERCHANT_HABIT_QUESTION = Regex("(?:最?常去|最?常消费(?:的)?|最常光顾)(?:的|哪(?:些|几)?家?)?(?:商户|商家|店)")
         val LEDGER_QUESTION = Regex("花了多少|花得多|花多|支出|收入|金额|笔数|几笔|结余|查账|账单|预算|报销|退款|走势|排行|合计|余额")
         // shortcut: 只拦明显的归因或劝告；需要保证不输出任何推测时，应改用本机正文。
         val MODEL_MOTIVE_OR_ADVICE = Regex("因为|由于|归因于|冲动消费|情绪性消费|建议|不妨|最好|应该|应当|别再|可以考虑")

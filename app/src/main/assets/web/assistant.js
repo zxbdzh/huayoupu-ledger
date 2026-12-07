@@ -30,6 +30,7 @@ const AssistantScreen = (() => {
     return snapshot;
   }
   function readSession(id) {
+    bridge.assistantShowSession(id);
     const raw = JSON.parse(bridge.assistantSession(id));
     return raw && raw.ok !== false ? raw : null;
   }
@@ -63,6 +64,7 @@ const AssistantScreen = (() => {
 
   function close() {
     stopPolling();
+    bridge.assistantShowSession('');
   }
 
   function startPolling() {
@@ -157,11 +159,14 @@ const AssistantScreen = (() => {
     const turns = session?.turns || [];
     if (turns.length === 0) {
       renderedTurns = 0;
+      const name = snapshot?.memory?.active ? snapshot.memory.name : '';
       box.innerHTML = `<div class="asst-empty">
-        <p>试试这样问：</p>
+        <p>${name ? `${escapeHtml(name)}，想查点什么？` : '试试这样问：'}</p>
         <button type="button" data-q="这个月外卖花了多少">这个月外卖花了多少</button>
         <button type="button" data-q="和上个月比呢">和上个月比呢</button>
         <button type="button" data-q="这个月支出按分类排行">这个月支出按分类排行</button>
+        <button type="button" data-q="最近常去的商户有哪些">最近常去的商户有哪些</button>
+        ${snapshot?.memory?.active && snapshot.memory.merchants.length ? '<button type="button" data-q="你记住了哪些商户？">你记住了哪些商户？</button>' : ''}
       </div>`;
       box.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => send(b.dataset.q)));
       return;
@@ -239,9 +244,12 @@ const AssistantScreen = (() => {
     // 澄清卡：候选来自本地查询，用户点一下就把选择带回原问句。
     const choice = turn.choice;
     const actionable = !busy && state === 'completed' && session?.turns?.at(-1) === turn;
+    const turnIndex = Number(key.slice(key.lastIndexOf(':') + 1));
+    const choicePrompt = choice?.field === 'advice' ? '想听听怎么调整开销吗？'
+      : choice?.field === 'habit' ? `最近有几天在「${choice.merchant}」消费。要记住这个商户吗？` : '';
     const choices = choice && Array.isArray(choice.candidates) && choice.candidates.length
-      ? `${choice.field === 'advice' ? '<p class="asst-note">想听听怎么调整开销吗？</p>' : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
-          `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${Number(key.slice(key.lastIndexOf(':') + 1))}" data-choice-value="${escapeHtml(candidate)}">${escapeHtml(candidate)}</button>`).join('')}</div>`
+      ? `${choicePrompt ? `<p class="asst-note">${escapeHtml(choicePrompt)}</p>` : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
+          `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${turnIndex}" data-choice-value="${escapeHtml(candidate)}">${escapeHtml(candidate)}</button>`).join('')}</div>`
       : '';
     const followUps = followUpsFor(turn);
     return `<div class="asst-turn${isNew ? ' is-new' : ''}">
@@ -562,6 +570,7 @@ const AssistantScreen = (() => {
 
     const baseUrl = config.baseUrl || '';
     box.innerHTML = `
+      <div class="asst-setup-heading"><button type="button" id="asst-memory-open">本机偏好</button></div>
       <label class="asst-field"><input type="checkbox" id="asst-enabled" ${config.enabled ? 'checked' : ''}> 开启账本助手</label>
       <p class="muted small asst-address" id="asst-service-address">服务地址：${escapeHtml(baseUrl || '未配置，请先在 AI 设置中填写')}</p>
       <p class="asst-warn" id="asst-disclosure"><strong>会发送</strong>：你主动发送的问题、近期问句、查询状态，以及账单统计数字（如金额、笔数）、统计日期、收支方向和匿名分组。<br><strong>账本中不会发送</strong>：商户、分类名、备注、账户、标签、截图和逐笔记录。</p>
@@ -575,11 +584,70 @@ const AssistantScreen = (() => {
         <button type="button" id="asst-open-ai">打开 AI 设置</button>
       </div>
       <p class="muted small" id="asst-test-result" role="status">${escapeHtml(config.testResult || '')}</p>`;
+    el('asst-memory-open').onclick = openMemory;
     // 轮询可能更新 snapshot，授权提交仍须使用眼前这份表单显示的地址。
     el('asst-save').onclick = () => saveSetup(baseUrl);
     el('asst-test').onclick = () => test(false);
     el('asst-probe').onclick = () => test(true);
     el('asst-open-ai').onclick = () => { setupRequested = false; go('vision-ai'); };
+  }
+
+  function openMemory() {
+    const profile = readSnapshot().memory;
+    const merchants = profile.merchants || [];
+    showSheet('本机偏好', `<div class="asst-memory">
+      <label class="asst-memory-switch"><input type="checkbox" id="asst-memory-active" ${profile.active ? 'checked' : ''}> 使用本机偏好</label>
+      <label for="asst-memory-name">称呼 <span class="muted">（选填）</span></label>
+      <input class="month-input" type="text" id="asst-memory-name" maxlength="24" value="${escapeHtml(profile.name)}">
+      <label for="asst-memory-style">查账回答偏好</label>
+      <select class="month-input" id="asst-memory-style">
+        <option value="">默认</option>
+        <option value="brief" ${profile.style === 'brief' ? 'selected' : ''}>简短一点</option>
+        <option value="detailed" ${profile.style === 'detailed' ? 'selected' : ''}>多说一点依据</option>
+      </select>
+      <section aria-label="已记住的商户">
+        <h3>已记住的商户</h3>
+        ${merchants.length ? `<ul>${merchants.map((name, index) => `<li><span>${escapeHtml(name)}</span>
+          <button type="button" data-forget-merchant="${index}" aria-label="移除 ${escapeHtml(name)}">移除</button></li>`).join('')}</ul>` : '<p class="muted">还没有记住的商户</p>'}
+      </section>
+      <p class="muted asst-memory-note">称呼和商户名只存这台设备。发送查账统计以生成回答时，会一并发送所选的回答风格。</p>
+      <p id="asst-memory-status" role="status" hidden></p>
+      <div class="sheet-actions"><button type="button" class="primary" id="asst-memory-save">保存偏好</button></div>
+    </div>`);
+    const showError = (message) => {
+      const status = el('asst-memory-status');
+      status.textContent = message;
+      status.hidden = false;
+    };
+    el('asst-memory-save').onclick = () => {
+      const result = JSON.parse(bridge.assistantSaveMemory(JSON.stringify({
+        active: el('asst-memory-active').checked,
+        name: el('asst-memory-name').value,
+        style: el('asst-memory-style').value,
+      })));
+      if (!result.ok) return showError(result.error);
+      closeSheet();
+      readSnapshot();
+      session = currentId ? readSession(currentId) : null;
+      drawLog();
+      notify('已保存本机偏好');
+    };
+    el('sheet').querySelectorAll('[data-forget-merchant]').forEach((button) => {
+      button.onclick = () => {
+        const result = JSON.parse(bridge.assistantForgetMerchant(merchants[Number(button.dataset.forgetMerchant)]));
+        if (!result.ok) return showError(result.error);
+        const entry = button.closest('li');
+        const list = entry.parentElement;
+        entry.remove();
+        if (!list.children.length) {
+          const empty = document.createElement('p');
+          empty.className = 'muted';
+          empty.textContent = '还没有记住的商户';
+          list.replaceWith(empty);
+        }
+        notify('已移除商户');
+      };
+    });
   }
 
   /* ---------- 交互 ---------- */
@@ -673,6 +741,7 @@ const AssistantScreen = (() => {
     const created = JSON.parse(bridge.assistantNew());
     if (!created.ok) return;
     currentId = created.session.id;
+    bridge.assistantShowSession(currentId);
     renderedTurns = 0;
     session = created.session;
     readSnapshot();

@@ -39,6 +39,21 @@
 .asst-actions button:first-child{background:#16866c;border-color:#16866c;color:#fff}
 .asst-actions button:active{background:#f2f4f6}
 
+.asst-setup-heading{display:flex;justify-content:flex-end}
+#asst-memory-open,.asst-memory li button{min-width:48px;min-height:48px;padding:0 12px;color:inherit;font-weight:600}
+.asst-memory{display:grid;gap:8px;font-size:14px;color:inherit}
+.asst-memory .month-input{width:100%;min-height:48px;margin:0 0 6px;font-size:16px}
+.asst-memory li{display:flex;gap:12px;align-items:center;min-height:48px}
+/* 宿主弹层会把 label 和 input 铺满一行；开关要在两种主题下保持同排。 */
+#sheet .asst-memory-switch{display:flex;gap:12px;align-items:center;min-height:48px;margin:0}
+#sheet .asst-memory-switch input{flex:none;width:18px;height:18px;margin:0;padding:0;accent-color:#16866c}
+.asst-memory h3{margin:8px 0 4px;font-size:14px}
+.asst-memory ul{padding:0;margin:0;list-style:none}
+.asst-memory li{justify-content:space-between;border-bottom:1px solid currentColor;border-color:color-mix(in srgb,currentColor 14%,transparent)}
+.asst-memory li span{overflow-wrap:anywhere}
+.asst-memory li button{flex:none}
+.asst-memory-note{margin:4px 0;font-size:13px;line-height:1.5}
+
 /* 对话历史：抽屉里竖向排列，和聊天产品的会话列表一致，会话多了也不挤。 */
 #asst-history{position:fixed;top:auto;left:0;right:0;bottom:0;margin:0 auto;width:100%;max-width:560px;
   max-height:70vh;border:0;border-radius:22px 22px 0 0;

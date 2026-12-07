@@ -21,6 +21,7 @@ class AssistantModel(
     private val declarations: List<FunctionDeclaration>,
     private val redaction: AssistantRedaction = AssistantRedaction(),
     private val requiredMetric: String = "amount",
+    private val answerStyle: () -> String = { "" },
     private val onUnsupportedTool: () -> Unit = {},
 ) : Model {
     override val name: String get() = model
@@ -32,22 +33,32 @@ class AssistantModel(
 
     override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
         val url = baseUrl.trimEnd('/') + "/chat/completions"
-        val body = redaction.protect(AssistantOutbound.request(model, request, declarations, stream, requiredMetric))
-        AssistantOutbound.validate(body)
+        fun requestBody(useStream: Boolean): JSONObject {
+            val outbound = AssistantOutbound.request(model, request, declarations, useStream, requiredMetric)
+            val system = outbound.getJSONArray("messages").optJSONObject(0)?.takeIf { it.optString("role") == "system" }
+            // 每次发送（含空流回退）都读取当前设置。system 不经脱敏，故只附加固定文案。
+            val style = when (answerStyle()) {
+                "brief" -> "\n回答偏好：先给结论，正文尽量简短。"
+                "detailed" -> "\n回答偏好：说明结论、期间和已知依据。"
+                else -> ""
+            }
+            if (style.isNotEmpty()) system?.put("content", system.getString("content") + style)
+            return redaction.protect(outbound).also(AssistantOutbound::validate)
+        }
         val response = if (!stream) {
-            AssistantOutbound.response(transport.complete(url, apiKey, body), ::acceptsTool)
+            AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
         } else {
             val text = StringBuilder()
             val calls = mutableMapOf<Int, AssistantOutbound.FunctionCallDraft>()
             try {
-                transport.stream(url, apiKey, body).collect { chunk ->
+                transport.stream(url, apiKey, requestBody(true)).collect { chunk ->
                     if (chunk.has("error")) throw AssistantServiceException()
                     text.append(AssistantOutbound.textDelta(chunk))
                     AssistantOutbound.accumulate(chunk, calls)
                 }
                 val finalCalls = calls.toSortedMap().values.map { it.toCall() }
                 if (text.isBlank() && finalCalls.isEmpty()) {
-                    AssistantOutbound.response(transport.complete(url, apiKey, JSONObject(body.toString()).put("stream", false)), ::acceptsTool)
+                    AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
                 } else if (finalCalls.any { !acceptsTool(it.name) }) {
                     // 同一响应夹带未声明工具时，连附带文字也丢弃，避免把模型声称的代办成功展示出来。
                     AssistantOutbound.response("未执行任何修改。", emptyList())

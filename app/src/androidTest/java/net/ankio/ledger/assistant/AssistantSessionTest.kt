@@ -153,7 +153,10 @@ class AssistantSessionTest {
                 assertTrue(disclosure.contains("匿名分组"))
                 assertTrue(disclosure.contains("逐笔记录"))
                 web.run("document.getElementById('asst-save').click()")
-                assertTrue(web.text("document.getElementById('asst-test-result').textContent").contains("统计摘要"))
+                // 未完整授权也要允许保存，撤销才会生效；缺少摘要授权仍禁止实际发送。
+                assertFalse(assistant.config().summaryConsent)
+                assertFalse(assistant.allows(vision))
+                assertEquals("true", web.value("document.getElementById('asst-question').disabled"))
 
                 // 通过原生桥换地址，保留当前页面中用户看到的旧地址和未提交的勾选。
                 web.run("document.getElementById('asst-summary-consent').checked=true")

@@ -1244,10 +1244,9 @@ class LedgerWebBridge(private val activity: MainActivity) {
             val baseUrl = shared.config().baseUrl
             // 页面只提交渲染时看到的地址；服务变动后不能把旧勾选写到新地址。
             if (input.opt("baseUrl") != baseUrl) return@synchronized false
-            if (enabled) {
+            // 撤销任一授权也必须可保存；只有两项都同意、准备启用发送时才校验服务配置。
+            if (enabled && consent && summaryConsent) {
                 checkInput(baseUrl.isNotBlank(), "请先在 AI 设置中填写服务地址")
-                checkInput(consent, "请先同意发送对话")
-                checkInput(summaryConsent, "请先同意发送账单统计摘要")
                 checkInput(shared.apiKey() != null, "请先在 AI 设置中填写 API Key")
                 checkInput(model.isNotBlank(), "请填写助手使用的文本模型")
             }

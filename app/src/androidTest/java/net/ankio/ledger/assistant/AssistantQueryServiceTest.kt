@@ -55,6 +55,80 @@ class AssistantQueryServiceTest {
     }
 
     @Test
+    fun monthlyBudgetUsesTheSameMonthAndSpendingAsHome() = withStore { store ->
+        store.merge(listOf(
+            row("2026-06-02", 3000),
+            row("2026-06-25", 4000),
+            row("2026-06-03", 5000, state = RecordState.REVIEW),
+            row("2026-05-31", 6000),
+        ))
+        val query = AssistantQueryService(store, zone, monthlyLimit = { 6000L }) { LocalDate.parse("2026-06-10") }
+        val result = query.execute("ledger_budget", JSONObject().put("period", "this_month"))
+        assertEquals("ok", result.getString("status"))
+        val card = result.getJSONObject("card")
+        assertEquals("2026-06-01", card.getString("from"))
+        assertEquals("2026-06-30", card.getString("through"))
+        assertEquals(6000L, card.getLong("limit"))
+        assertEquals(7000L, card.getLong("spent"))
+        assertEquals(LedgerReadView(store).summary("2026-06").getJSONObject("totals").getLong("expense"), card.getLong("spent"))
+        assertEquals(-1000L, card.getLong("remaining"))
+        assertEquals("unsupported", query.execute("ledger_budget", JSONObject().put("category", "餐饮")).getString("status"))
+        assertEquals("unsupported", query.execute("ledger_budget", JSONObject().put("period", "this_week")).getString("status"))
+        val january = AssistantQueryService(store, zone, monthlyLimit = { 6000L }) { LocalDate.parse("2026-01-31") }
+        for (period in listOf("this_quarter", "this_year")) {
+            assertEquals("unsupported", january.execute("ledger_budget", JSONObject().put("period", period)).getString("status"))
+        }
+    }
+
+    @Test
+    fun dailyFiltersAndReimbursementMatchLedgerReadViews() = withStore { store ->
+        val account = net.ankio.ledger.data.LedgerAccount(name = "合成差旅账户", amountCents = 20000)
+        store.merge(listOf(
+            row("2026-11-02", 2800, merchant = "合成餐馆", category = "餐饮/外卖").copy(
+                accountUid = account.uid, tags = listOf("差旅"), requiresReimbursement = true,
+            ),
+            row("2026-11-03", 1900, merchant = "合成商店", category = "日用").copy(tags = listOf("差旅补充")),
+        ), listOf(account))
+        val service = AssistantQueryService(store, zone)
+        val page = LedgerReadView(store)
+        val range = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
+        val all = page.records("2026-11", statistical = true).getJSONArray("records")
+        val cases = listOf(
+            JSONObject() to all,
+            JSONObject().put("category", "餐饮") to page.records("2026-11", category = "餐饮", statistical = true).getJSONArray("records"),
+            JSONObject().put("merchant", "合成餐馆") to page.records("2026-11", search = "合成餐馆", statistical = true).getJSONArray("records"),
+            JSONObject().put("account", account.name) to org.json.JSONArray().put(all.getJSONObject(1)),
+            JSONObject().put("tags", JSONArray().put("差旅")) to page.records("2026-11", tag = "差旅").getJSONArray("records"),
+            JSONObject().put("reimbursement", "required") to page.records("2026-11", reimbursement = "required").getJSONArray("records"),
+        )
+        fun ids(rows: JSONArray) = (0 until rows.length()).map { rows.getJSONObject(it).getLong("id") }
+        for ((filter, expected) in cases) {
+            val args = JSONObject(range.toString())
+            filter.keys().forEach { args.put(it, filter.get(it)) }
+            val actual = service.execute("ledger_list", args).getJSONObject("card").getJSONArray("rows")
+            assertEquals(filter.toString(), ids(expected), ids(actual))
+        }
+    }
+
+    @Test
+    fun reimbursementUsesTheSamePostedExpensesAsReimbursementPage() = withStore { store ->
+        val expense = row("2026-11-02", 2800, merchant = "报销支出").copy(requiresReimbursement = true)
+        val income = row("2026-11-03", 1900, merchant = "带标记的收入", direction = Direction.INCOME).copy(requiresReimbursement = true)
+        val pending = row("2026-11-04", 1100, merchant = "带标记的待确认支出", state = RecordState.REVIEW).copy(requiresReimbursement = true)
+        val deleted = row("2026-11-05", 500, merchant = "已暂删支出").copy(requiresReimbursement = true)
+        store.merge(listOf(expense, income, pending, deleted))
+        assertTrue(store.softDelete(store.all().single { it.uid == deleted.uid }.id))
+        val page = net.ankio.ledger.data.ReimbursementStore(context, store).snapshot().getJSONArray("expenses")
+        val args = JSONObject("""{"from":"2026-11-01","through":"2026-11-30","reimbursement":"required"}""")
+        val service = AssistantQueryService(store, zone)
+        val rows = service.execute("ledger_list", args).getJSONObject("card").getJSONArray("rows")
+        assertEquals(1, page.length())
+        assertEquals(1, rows.length())
+        assertEquals(page.getJSONObject(0).getLong("id"), rows.getJSONObject(0).getLong("id"))
+        assertEquals("no_match", service.execute("ledger_list", args.put("state", "review")).getString("status"))
+    }
+
+    @Test
     fun monthComparisonStopsAtShorterMonthEnd() = withStore { store ->
         store.merge(listOf(row("2026-02-28", 900), row("2026-03-01", 400), row("2026-03-31", 1500)))
         val service = AssistantQueryService(store, zone) { LocalDate.parse("2026-03-31") }
@@ -525,6 +599,36 @@ class AssistantQueryServiceTest {
             JSONObject().put("from", "2026-11-01").put("through", "2026-11-30"),
         )
         assertEquals(1, posted.getJSONObject("card").getJSONObject("totals").getInt("expenseCount"))
+    }
+
+    @Test
+    fun refundsUseLedgerStatusAndPendingKeepsUnknownAmount() = withStore { store ->
+        val ordinary = row("2026-11-01", 1100, merchant = "退款字样商户", note = "不是真正退款")
+        val original = row("2026-11-02", 8000, merchant = "测试商店")
+        val pending = row("2026-11-03", null, merchant = "待核对商店", state = RecordState.REVIEW)
+        val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000, "cumulative", null)
+        store.merge(listOf(ordinary, original.copy(bill = original.bill.copy(refund = refund)), pending))
+        val service = AssistantQueryService(store, zone)
+        val args = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
+        val refunds = service.execute("ledger_list", JSONObject(args.toString()).put("refund", "any"))
+            .getJSONObject("card").getJSONArray("rows")
+        assertEquals(1, refunds.length())
+        val record = store.all().single { it.bill.merchant == "测试商店" }
+        val actual = refunds.getJSONObject(0)
+        assertEquals(record.state.name, actual.getString("state"))
+        assertEquals(record.bill.amountCents, actual.getLong("amount"))
+        assertEquals(2000L, actual.getLong("refunded"))
+        val reviews = service.execute("ledger_list", JSONObject(args.toString()).put("state", "review").put("merchant", "待核对商店"))
+            .getJSONObject("card").getJSONArray("rows")
+        assertEquals(1, reviews.length())
+        assertTrue(reviews.getJSONObject(0).isNull("amount"))
+        for (tool in listOf("ledger_summary", "ledger_breakdown", "ledger_compare", "ledger_trend")) {
+            val result = service.execute(tool, JSONObject(args.toString()).put("state", "review"))
+            assertEquals(tool, "invalid_filter", result.getString("status"))
+            assertFalse(result.has("card"))
+        }
+        assertEquals("no_match", service.execute("ledger_list", JSONObject(args.toString())
+            .put("refund", "any").put("state", "review")).getString("status"))
     }
 
     /** 未知筛选字段被丢弃，不会拼进 SQL。 */

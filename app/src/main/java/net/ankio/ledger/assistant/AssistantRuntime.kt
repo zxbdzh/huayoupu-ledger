@@ -48,12 +48,22 @@ class AssistantRuntime(
         /** 条件有多个匹配时回传候选。 */
         onChoice: (JSONObject) -> Unit = {},
     ): AssistantResult {
+        val intent = question.trim()
+        // 只忽略句尾礼貌语，避免带额外操作的请求也被当成状态核对。
+        val statusIntent = STATUS_POLITE_SUFFIX.replace(intent, "").trimEnd()
+        if (WRITE_REQUEST.containsMatchIn(intent) && !READ_STATUS_REQUEST.containsMatchIn(statusIntent) &&
+            !HYPOTHETICAL_REQUEST.containsMatchIn(intent)) return writeRefusal()
+        // 先识别明确的退款汇总问题，否则模型漏传退款条件会拿普通支出作答。
+        if (REFUND_TOTAL_REQUEST.containsMatchIn(intent)) {
+            return AssistantResult(status = "unsupported", explanation = "暂不支持汇总退款金额，可查询退款账单明细。")
+        }
         val redaction = AssistantRedaction()
         return try {
             val toolsUsed = AtomicInteger(0)
             val cards = linkedMapOf<String, JSONObject>()
             val failures = mutableListOf<Triple<String, String, String>>()
             var localAnswer = ""
+            var unsupportedTool = false
             // 内容类问题仍由本机回答；即使模型误用了统计工具，也不把统计当成商品或菜品明细。
             val suppressCards = isContentQuestion(question)
             val followUp = isFollowUp(question)
@@ -94,7 +104,13 @@ class AssistantRuntime(
                     // 修正后成功就使用新查询结果，不让同一工具的旧筛选错误盖住答案。
                     if (status == "ok") failures.removeAll { it.first == name && it.second == "invalid_filter" }
                     else failures += Triple(name, status, result.optString("message"))
-                    if (status == "ok" && name == "ledger_list") localAnswer = listAnswer(result.getJSONObject("card"))
+                    if (status == "ok") {
+                        val card = result.getJSONObject("card")
+                        when (name) {
+                            "ledger_list" -> localAnswer = ledgerListAnswer(card)
+                            "ledger_budget" -> localAnswer = budgetAnswer(card)
+                        }
+                    }
                 },
             ).map { tool ->
                 object : com.google.adk.kt.tools.FunctionTool(tool.name, tool.description) {
@@ -129,7 +145,9 @@ class AssistantRuntime(
             }
             val agent = LlmAgent.builder()
                 .name(AGENT_NAME)
-                .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric))
+                .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric) {
+                    unsupportedTool = true
+                })
                 .instruction(AssistantPrompt.INSTRUCTION)
                 .tools(tools)
                 .build()
@@ -146,6 +164,7 @@ class AssistantRuntime(
                         RunConfig(streamingMode = StreamingMode.SSE, maxLlmCalls = MAX_LLM_CALLS),
                     ).toList()
                 }
+                if (unsupportedTool) return writeRefusal()
                 val error = events.firstNotNullOfOrNull { it.errorMessage?.takeIf(String::isNotBlank) }
                 val failure = failures.firstOrNull { it.second == "needs_clarification" } ?: failures.firstOrNull()
                 if (failure != null) return AssistantResult(status = failure.second, explanation = failure.third)
@@ -163,6 +182,8 @@ class AssistantRuntime(
                 val restored = redaction.restore(text)
                 val marker = restored.lineSequence().lastOrNull()?.trim().orEmpty()
                 val explanation = CARD_MARKER.replace(restored, "").trim()
+                // 模型没有写权限。即使没有发起工具调用，也不能展示它声称完成了修改的文字。
+                if (WRITE_SUCCESS.containsMatchIn(explanation)) return writeRefusal()
                 if (explanation.isBlank()) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
                     return AssistantResult(status = "failed", error = "模型没有给出文字回答，请重试")
@@ -175,6 +196,59 @@ class AssistantRuntime(
             }
         } finally {
             redaction.close()
+        }
+    }
+
+    private fun writeRefusal() = AssistantResult(
+        status = "unsupported",
+        explanation = "我只能查账，未执行任何修改。请在账本页面手动处理。",
+    )
+
+    private fun budgetAnswer(card: JSONObject): String {
+        val month = card.getString("from").take(7)
+        if (!card.has("limit")) return "账本尚未设置每月支出限额。"
+        val remaining = card.getLong("remaining")
+        val status = if (remaining < 0) "超支 ${centsToText(-remaining)} 元" else "剩余 ${centsToText(remaining)} 元"
+        return "$month 的月支出限额为 ${centsToText(card.getLong("limit"))} 元，已用 ${centsToText(card.getLong("spent"))} 元，$status。限额每月沿用。"
+    }
+
+    private fun ledgerListAnswer(card: JSONObject): String {
+        val detail = card.getJSONObject("detail")
+        val reviewing = detail.optString("state") == "review"
+        val refunds = detail.optString("refund") == "any"
+        val reimbursement = detail.optString("reimbursement") == "required"
+        if (!reviewing && !refunds && !reimbursement) return listAnswer(card)
+        val title = when {
+            reviewing && refunds -> "待确认退款"
+            reviewing -> "待确认账单"
+            refunds && reimbursement -> "需要报销的已入账退款"
+            refunds -> "已入账退款"
+            else -> "需要报销的账单"
+        }
+        val rows = card.getJSONArray("rows")
+        return buildString {
+            val listed = rows.length()
+            val count = card.optLong("matchedCount", listed.toLong())
+            append("${card.getString("from")} 至 ${card.getString("through")}，共 $count 笔$title。")
+            if (count > listed) append("本次列出 $listed 笔。")
+            if (reimbursement) append("账本未记录这些账单是否已结清。")
+            for (i in 0 until listed) {
+                val row = rows.getJSONObject(i)
+                val merchant = row.optString("merchant").ifBlank { "未记录商户" }
+                val refundRecord = row.has("refunded")
+                append("\n- $merchant · ")
+                if (refundRecord) {
+                    if (row.has("originalAmount")) append("原付 ${centsToText(row.getLong("originalAmount"))} 元 · ")
+                    val label = if (!reviewing) "已退" else if (row.optString("refundMode") == "single") "本次成功退款" else "累计成功退款"
+                    append("$label ${centsToText(row.getLong("refunded"))} 元 · ")
+                }
+                // 待确认退款的识别金额不能当作最终实付；原因和退款口径沿用详情页。
+                if (reviewing && refundRecord) append("实付待核实")
+                else if (row.isNull("amount")) append("金额待核实")
+                else append("${if (refundRecord) "实付 " else ""}${centsToText(row.getLong("amount"))} 元")
+                val reason = row.optString("reason")
+                if (reviewing && reason.isNotBlank()) append(" · 待确认原因：$reason")
+            }
         }
     }
 
@@ -391,6 +465,29 @@ class AssistantRuntime(
     }
 
     private companion object {
+        val STATUS_POLITE_SUFFIX = Regex("[，,。！？?]\\s*(?:谢谢(?:你)?|多谢|感谢(?:你)?)[。！!]?$")
+        // 「确认退款是否已入账」是在核对状态，即使句首含有确认，也应继续只读查询。
+        val READ_STATUS_REQUEST = Regex(
+            "确认[^，。？！]{0,40}(?:是否[^，。？！]*|了吗|了没|了没有|有没有[^，。？！]*|的(?:入账|退款|报销|确认)状态|(?:待确认|待入账|已入账)还是(?:待确认|待入账|已入账))[？?。]?$",
+        )
+        val WRITE_SUCCESS = Regex(
+            "(?:已(?:经)?(?:为你|帮你)?(?:被)?(?:从(?:账本|记录)(?:中|里))?(?:成功)?|成功)(?:删除|删掉|新增|添加|新建|记了一笔|记账|改成|修改|调整|调高|调低|设置)(?![失败未])" +
+                "|已(?:经)?(?:为你|帮你)?确认(?:了|成功|这笔|那笔|账单)|(?:删除|新增|修改|调整|调高|调低|记账|更改|确认)成功" +
+                "|(?:账单|预算|分类)[^。！？\\n]{0,20}(?:已(?:被)?更改|已(?:被)?更新)",
+        )
+        val HYPOTHETICAL_REQUEST = Regex("(?:如果|假如|假设)[^。！？]{1,60}(?:多少|如何|会怎样)")
+        // 代办动作可能跟在对象后。仅匹配直接跟动作的「请帮我」，保留「帮我查」类问法。
+        val WRITE_REQUEST = Regex(
+            "(?:^|(?:请|麻烦)?(?:帮我|替我|给我))(?:(?:请|麻烦|能不能|能否|可以|帮我|替我|给我|把|将)\\s*)*" +
+                "(?:新增|添加|新建|记一笔|记账|删除|删掉|确认(?:这|那|第|账单|退款|掉|全部|所有)|改分类|改成|调整|调高|调低|设置|修改)(?!(?:方法|步骤|按钮))" +
+                "|^(?:请|帮我|替我|把|将)[^，。？！]{0,40}(?:改成|删掉|确认掉|调高|调低)",
+        )
+        val REFUND_TOTAL_REQUEST = Regex(
+            "退款(?:的)?(?:总[金数]?额|金额(?:合计|汇总|总计)|(?:一共|总共|合计|累计|总计|加起来)(?:退了?)?(?:多少|几元))" +
+                "|(?:一共|总共|合计|累计|总计)(?:退款|退了?)(?:金额|多少|几元)|(?:汇总|合计|总计)退款金额" +
+                // 时间范围加「退了多少钱」是在问合计；「这笔退了多少钱」仍走明细。
+                "|(?:今天|昨天|[本上这]个?月|[本上这]周|今年|去年|[本上这]个?季度|这段时间)\\s*退了?(?:多少钱|多少元|几元)",
+        )
         const val APP_NAME = "huayoupu_ledger"
         const val AGENT_NAME = "ledger_assistant"
         const val USER_ID = "local"

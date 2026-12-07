@@ -301,7 +301,7 @@ object AssistantOutbound {
     fun serviceError(): LlmResponse = LlmResponse.builder().errorMessage("模型服务返回错误").build()
 
     /** 把 OpenAI 兼容响应转成 ADK 的 LlmResponse；工具调用与文本都走 Part。 */
-    fun response(raw: JSONObject): LlmResponse {
+    fun response(raw: JSONObject, acceptsTool: (String) -> Boolean = { true }): LlmResponse {
         if (raw.has("error")) return serviceError()
         val message = raw.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
         val parts = mutableListOf<Part>()
@@ -312,9 +312,11 @@ object AssistantOutbound {
             for (i in 0 until calls.length()) {
                 val call = calls.optJSONObject(i) ?: continue
                 val fn = call.optJSONObject("function") ?: continue
+                val name = fn.optString("name")
+                if (!acceptsTool(name)) return response("未执行任何修改。", emptyList())
                 val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
                 parts += Part(functionCall = FunctionCall(
-                    name = fn.optString("name"),
+                    name = name,
                     args = args.keys().asSequence().associateWith { args.get(it) },
                     id = call.optString("id").takeIf { it.isNotBlank() },
                 ))

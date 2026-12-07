@@ -21,15 +21,21 @@ class AssistantModel(
     private val declarations: List<FunctionDeclaration>,
     private val redaction: AssistantRedaction = AssistantRedaction(),
     private val requiredMetric: String = "amount",
+    private val onUnsupportedTool: () -> Unit = {},
 ) : Model {
     override val name: String get() = model
+    private val allowedTools = declarations.mapTo(mutableSetOf()) { it.name }
+
+    private fun acceptsTool(name: String): Boolean = (name in allowedTools).also { allowed ->
+        if (!allowed) onUnsupportedTool()
+    }
 
     override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
         val url = baseUrl.trimEnd('/') + "/chat/completions"
         val body = redaction.protect(AssistantOutbound.request(model, request, declarations, stream, requiredMetric))
         AssistantOutbound.validate(body)
         val response = if (!stream) {
-            AssistantOutbound.response(transport.complete(url, apiKey, body))
+            AssistantOutbound.response(transport.complete(url, apiKey, body), ::acceptsTool)
         } else {
             val text = StringBuilder()
             val calls = mutableMapOf<Int, AssistantOutbound.FunctionCallDraft>()
@@ -41,7 +47,10 @@ class AssistantModel(
                 }
                 val finalCalls = calls.toSortedMap().values.map { it.toCall() }
                 if (text.isBlank() && finalCalls.isEmpty()) {
-                    AssistantOutbound.response(transport.complete(url, apiKey, JSONObject(body.toString()).put("stream", false)))
+                    AssistantOutbound.response(transport.complete(url, apiKey, JSONObject(body.toString()).put("stream", false)), ::acceptsTool)
+                } else if (finalCalls.any { !acceptsTool(it.name) }) {
+                    // 同一响应夹带未声明工具时，连附带文字也丢弃，避免把模型声称的代办成功展示出来。
+                    AssistantOutbound.response("未执行任何修改。", emptyList())
                 } else {
                     AssistantOutbound.response(text.toString(), finalCalls)
                 }
@@ -97,7 +106,7 @@ class LedgerTool(
     }
 }
 
-/** 五个工具的固定 JSON Schema；模型只能按这些字段提问。 */
+/** 只声明固定的查询工具；模型没有可调用的业务写入入口。 */
 object AssistantTools {
     private fun string(description: String) = Schema(type = Type.STRING, description = description)
     private fun integer(description: String) = Schema(type = Type.INTEGER, description = description)
@@ -129,6 +138,7 @@ object AssistantTools {
             "account" to account,
             "amountMin" to amountMin, "amountMax" to amountMax, "tags" to tags, "reimbursement" to reimbursement,
             "exclude" to exclude,
+            "refund" to Schema(type = Type.STRING, enum = listOf("any", "exclude"), description = "any 只查实际有退款记录的账单，exclude 排除退款账单"),
             "reset" to reset,
         ) + extra,
     )
@@ -162,6 +172,10 @@ object AssistantTools {
             )),
         ),
         FunctionDeclaration(
+            "ledger_budget", "查询账本已设置的月支出限额、所选月已用及剩余。若用户指定分类或其他范围，如实传参。",
+            schema(),
+        ),
+        FunctionDeclaration(
             "ledger_list", "列出符合条件的账单，可按最近或金额排序；查询待确认账单时传 state=review。",
             schema(mapOf(
                 "sort" to Schema(type = Type.STRING, enum = listOf("latest", "amount"), description = "排序方式"),
@@ -191,7 +205,10 @@ object AssistantPrompt {
         「这个月花多了吗」「本月支出分析」使用 ledger_compare，period=this_month、baseline=recent_three_months；明确要求和上月或指定日期比较时不要传 baseline。
         吃了什么、买了什么、最近几笔或逐笔明细用 ledger_list，明细由手机作答。问某个二级分类的金额时保留该分类（如「咖啡」传 餐饮/咖啡、「外卖」传 外卖），不能把父分类总额当成子分类金额。
         今天、上周等使用 period，最近 7 天用 days=7，近半年用 months=6，自定义日期使用 from/through，年份可省略。
-        「不算退款」「除了交通」将排除词放入 exclude。追问只传用户新指定的条件，换新话题传 reset=true。
+        查询月支出限额、预算目标和执行情况用 ledger_budget，默认本月，有分类或其他周期时保留原条件。预算数字由手机回答。
+        退款明细用 ledger_list、refund=any；退款金额汇总暂不支持，不能把实付统计或明细样本当作退款总额。待确认明细及笔数用 ledger_list、state=review，待确认退款同时传两项。
+        问需要报销的账单用 ledger_list、reimbursement=required；报销清单仅含已入账的支出，不能判断是否已结清。
+        「不算退款」用 refund=exclude；「除了交通」将排除词放入 exclude。追问只传用户新指定的条件，换新话题传 reset=true。
         只问花费金额时，向 ledger_summary 传 direction=expense、metric=amount；只问笔数时用 metric=count。不为解释补查逐笔或无关方向。
         问句中的 [[private_…]] 是手机生成的遮盖标记。它用于筛选时，把对应标记原样放入工具参数；回答需要引用时也原样保留，不猜测或拆分标记。
         一次可调用多个必要工具。查询成功后根据 summary 的真实数字直接用简短中文回答，不重复查同一结果。金额单位为分，回答换算为元；metric=count 时用笔数，ratio=0.25 表示 25%。compare 未指定方向时为支出；report 的 base 是前三个月同期月均，缺少 base 时历史不足，不能判断增减。

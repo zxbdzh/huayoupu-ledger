@@ -2,6 +2,7 @@ package net.ankio.ledger.assistant
 
 import net.ankio.ledger.data.BillTags
 import net.ankio.ledger.data.CategoryCatalog
+import net.ankio.ledger.data.LedgerReadView
 import net.ankio.ledger.data.LedgerStore
 import net.ankio.ledger.data.ReimbursementStore
 import org.json.JSONArray
@@ -14,12 +15,13 @@ import java.time.temporal.TemporalAdjusters
 import kotlin.math.roundToLong
 
 /**
- * 助手专用的只读查账服务：五个工具共用一套统计口径，精确数字只落在 [JSONObject] 卡片里，
- * 交给模型的只有 [status]。所有参数都先校验再拼进参数化 SQL，不接受任意表达式。
+ * 助手专用的只读查账服务。普通统计沿用账本口径，预算复用首页月汇总；
+ * 本机结果交由出站白名单另行裁剪，筛选条件只通过参数化 SQL 使用。
  */
 class AssistantQueryService(
     private val store: LedgerStore,
     private val zone: ZoneId = ZoneId.systemDefault(),
+    private val monthlyLimit: () -> Long = { 0L },
     private val today: () -> LocalDate = { LocalDate.now(zone) },
 ) {
 
@@ -39,6 +41,7 @@ class AssistantQueryService(
         val tags: List<String> = emptyList(),
         val reimbursement: String = "",
         val reviewOnly: Boolean = false,
+        val refund: String = "",
         /** 排除词：在商户、分类或备注中出现即排除。 */
         val exclude: List<String> = emptyList(),
     ) {
@@ -61,17 +64,29 @@ class AssistantQueryService(
             if (reimbursement.isNotEmpty()) put(JSONObject().put("label", "报销").put("value", if (reimbursement == "required") "需要报销" else "不需要报销"))
             if (exclude.isNotEmpty()) put(JSONObject().put("label", "排除").put("value", exclude.joinToString("、")))
             if (reviewOnly) put(JSONObject().put("label", "范围").put("value", "待确认账单"))
+            if (refund.isNotEmpty()) put(JSONObject().put("label", "退款").put("value", if (refund == "any") "仅退款账单" else "排除退款账单"))
         }
     }
 
     /** 工具入口；[previous] 用于追问继承，[selection] 用于消歧后继续原查询。 */
     fun execute(tool: String, arguments: JSONObject, previous: JSONObject? = null, selection: JSONObject? = null): JSONObject = try {
-        when (tool) {
-            "ledger_summary" -> summary(arguments, previous, selection)
-            "ledger_breakdown" -> breakdown(arguments, previous, selection)
-            "ledger_compare" -> compare(arguments, previous, selection)
-            "ledger_trend" -> trend(arguments, previous, selection)
-            "ledger_list" -> list(arguments, previous, selection)
+        // 待确认记录可能缺金额，其状态只能用明细查询核对，不参与统计。
+        val picked = selection?.optJSONObject("filters")
+        fun effective(key: String): String? = picked?.takeIf { it.has(key) }?.optString(key)
+            ?: arguments.takeIf { it.has(key) }?.optString(key)
+            ?: previous?.takeUnless { arguments.optBoolean("reset") }?.optString(key)
+        when {
+            tool in STATISTICAL_TOOLS && effective("state") == "review" ->
+                status("invalid_filter").put("message", "待确认账单请查询明细，暂不支持汇总")
+            // 退款账单按原付款日期筛选，普通统计累加实付，不能充当按退款日期统计的退款总额。
+            tool in STATISTICAL_TOOLS && effective("refund") == "any" ->
+                status("unsupported").put("message", "暂不支持汇总退款金额，可查询退款账单明细。")
+            tool == "ledger_summary" -> summary(arguments, previous, selection)
+            tool == "ledger_breakdown" -> breakdown(arguments, previous, selection)
+            tool == "ledger_compare" -> compare(arguments, previous, selection)
+            tool == "ledger_trend" -> trend(arguments, previous, selection)
+            tool == "ledger_list" -> list(arguments, previous, selection)
+            tool == "ledger_budget" -> budget(arguments, previous)
             // 写入类或未知工具一律拒绝，账本保持只读。
             else -> status("unsupported").put("message", "只能查询账单，不能修改账本")
         }
@@ -85,6 +100,40 @@ class AssistantQueryService(
         status("invalid_filter").put("message", error.message ?: "查询条件无效")
     } catch (error: Exception) {
         status("unavailable").put("message", "本地查询暂时不可用")
+    }
+
+    private fun budget(args: JSONObject, previous: JSONObject?): JSONObject {
+        val carry = previous?.takeIf { !args.optBoolean("reset") && it.optString("queryKind") == "budget" }
+        val scope = JSONObject(args.toString())
+        if (carry != null && PERIOD_KEYS.none(scope::has)) {
+            scope.put("from", carry.getString("from")).put("through", carry.getString("through"))
+        }
+        // 首页只有一项每月沿用的总限额，不能把总限额套到各分类或其他周期。
+        val unsupported = "账本目前只支持每月总支出限额，暂不支持这个预算范围"
+        if (scope.keys().asSequence().any { it in ARG_KEYS && it !in PERIOD_KEYS && it != "reset" }) {
+            return status("unsupported").put("message", unsupported)
+        }
+        val explicitDates = scope.optString("from").isNotBlank() || scope.optString("through").isNotBlank()
+        val period = scope.optString("period", "this_month")
+        if (!explicitDates && (scope.has("days") || scope.has("months") || period !in setOf("this_month", "last_month"))) {
+            return status("unsupported").put("message", unsupported)
+        }
+        val (from, through) = resolvePeriod(scope)
+        val end = from.with(TemporalAdjusters.lastDayOfMonth())
+        val naturalCurrentMonth = !explicitDates && period == "this_month"
+        if (from.dayOfMonth != 1 || (through != end && !naturalCurrentMonth)) {
+            return status("unsupported").put("message", unsupported)
+        }
+        val f = Filters(from, end)
+        val detail = detailArgs(f).apply { getJSONObject("carry").put("queryKind", "budget") }
+        val card = queryJson(f).put("kind", "budget").put("detail", detail)
+        val limit = monthlyLimit()
+        if (limit > 0) {
+            // 选中的整月与首页一致，包括该月已经入账的日期晚于今天的账单。
+            val spent = LedgerReadView(store).summary(from.toString().take(7)).getJSONObject("totals").getLong("expense")
+            card.put("limit", limit).put("spent", spent).put("remaining", limit - spent)
+        }
+        return ok(f, card)
     }
 
     private fun summary(args: JSONObject, previous: JSONObject?, selection: JSONObject?): JSONObject {
@@ -317,8 +366,14 @@ class AssistantQueryService(
             .put("from", f.from.toString()).put("through", f.through.toString())
             .put("filters", f.labels()).put("calculatedAt", System.currentTimeMillis())
             .put("rows", rows).put("detail", detailArgs(f))
-        // 待确认账单可能缺金额或疑似重复，卡片不汇总金额。
         if (!f.reviewOnly) card.put("count", rows.length())
+        // 专项明细最多展示 20 条，但待确认笔数不受展示上限影响。
+        if (f.reviewOnly || f.refund == "any" || f.reimbursement == "required") {
+            val (condition, params) = where(f)
+            store.readableDatabase.rawQuery("SELECT COUNT(*) FROM records r WHERE $condition", params.toTypedArray()).use { cursor ->
+                if (cursor.moveToFirst()) card.put("matchedCount", cursor.getLong(0))
+            }
+        }
         return ok(f, card)
     }
 
@@ -348,7 +403,8 @@ class AssistantQueryService(
             else -> throw IllegalArgumentException("收支方向只能是收入或支出")
         }
         val category = merged.optString("category").trim().takeIf { it.isNotEmpty() }?.let { resolveCategory(it, direction) }
-        val merchant = merged.optString("merchant").trim().takeIf { it.isNotEmpty() }?.let { resolveMerchant(it) }
+        val reviewOnly = merged.optString("state") == "review"
+        val merchant = merged.optString("merchant").trim().takeIf { it.isNotEmpty() }?.let { resolveMerchant(it, reviewOnly) }
         val keyword = merged.optString("keyword").trim().takeIf { it.isNotEmpty() }
             ?.also { if (it.length > 50) throw IllegalArgumentException("关键词过长") }
         val account = merged.optString("account").trim().takeIf { it.isNotEmpty() }?.let { resolveAccount(it) }
@@ -360,7 +416,8 @@ class AssistantQueryService(
                 .also { if (it.isNotEmpty()) BillTags.validate(it) }
         }.orEmpty()
         val reimbursement = merged.optString("reimbursement").takeIf { it in setOf("required", "notRequired") } ?: ""
-        val reviewOnly = merged.optString("state") == "review"
+        val refund = merged.optString("refund")
+        require(refund in setOf("", "any", "exclude")) { "退款筛选条件无效" }
         // 模型偶尔把单元素数组写成字符串，这里两种形态都接受。
         val exclude = run {
             val raw = merged.opt("exclude")
@@ -378,7 +435,7 @@ class AssistantQueryService(
             category = category, merchant = merchant, keyword = keyword,
             accountUid = account?.first, accountName = account?.second,
             amountMin = min, amountMax = max, tags = tags,
-            reimbursement = reimbursement, reviewOnly = reviewOnly, exclude = exclude,
+            reimbursement = reimbursement, reviewOnly = reviewOnly, refund = refund, exclude = exclude,
         )
     }
 
@@ -501,9 +558,15 @@ class AssistantQueryService(
         return matched
     }
 
-    private fun resolveMerchant(term: String): String {
+    private fun resolveMerchant(term: String, reviewOnly: Boolean): String {
         val all = mutableListOf<String>()
-        store.readableDatabase.rawQuery("SELECT DISTINCT merchant FROM records WHERE merchant<>'' AND state='POSTED' LIMIT 2000", null).use { c ->
+        // 待确认账单里的新商户也要能按名称定位，暂删记录不参与消歧。
+        store.readableDatabase.rawQuery(
+            "SELECT DISTINCT r.merchant FROM records r WHERE r.merchant<>'' AND r.state=? " +
+                "AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id) " +
+                "AND (r.merchant=? OR instr(r.merchant,?)>0) ORDER BY (r.merchant=?) DESC, r.merchant LIMIT 9",
+            arrayOf(if (reviewOnly) "REVIEW" else "POSTED", term, term, term),
+        ).use { c ->
             while (c.moveToNext()) all += c.getString(0)
         }
         all.firstOrNull { it == term }?.let { return it }
@@ -532,21 +595,25 @@ class AssistantQueryService(
     private data class Totals(val income: Long, val expense: Long, val incomeCount: Int, val expenseCount: Int)
 
     private fun where(f: Filters): Pair<String, List<String>> {
-        val amount = ReimbursementStore.statisticalAmountSql()
+        val amount = if (f.reviewOnly) "r.amount" else ReimbursementStore.statisticalAmountSql()
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
         if (f.reviewOnly) {
-            // 待确认账单与已入账统计分开，不套统计口径的金额条件。
-            clauses += "r.state<>'POSTED'"
+            // 待确认账单使用原始金额，缺金额的记录不命中金额区间。
+            clauses += "r.state='REVIEW'"
             clauses += "NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)"
         } else {
             clauses += "r.state='POSTED' AND (r.direction='EXPENSE' OR (r.direction='INCOME' AND $amount>0))"
             clauses += "NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)"
-            clauses += when (f.reimbursement) {
-                "required" -> "r.requires_reimbursement=1"
-                "notRequired" -> "r.requires_reimbursement=0"
-                else -> "1=1"
-            }
+        }
+        // 与报销页一致：只有已入账的支出能进入报销清单，即使其他记录也带有该标志。
+        when (f.reimbursement) {
+            "required" -> clauses += "r.state='POSTED' AND r.direction='EXPENSE' AND r.requires_reimbursement=1"
+            "notRequired" -> clauses += "r.requires_reimbursement=0"
+        }
+        when (f.refund) {
+            "any" -> clauses += "r.refund_provider IS NOT NULL"
+            "exclude" -> clauses += "r.refund_provider IS NULL"
         }
         clauses += "r.occurred_at>=? AND r.occurred_at<?"
         args += startMillis(f.from).toString()
@@ -628,7 +695,7 @@ class AssistantQueryService(
             category = text("category"), merchant = text("merchant"), keyword = text("keyword"),
             accountUid = text("accountUid"), amountMin = text("amountMin")?.let(::money),
             amountMax = text("amountMax")?.let(::money), tags = words("tags"),
-            reimbursement = detail.getString("reimbursement"), exclude = words("exclude"))
+            reimbursement = detail.getString("reimbursement"), refund = text("refund").orEmpty(), exclude = words("exclude"))
         val limit = 50
         val (condition, filterArgs) = where(f)
         val groupCondition = if (category == null) "" else " AND $CATEGORY_GROUP=?"
@@ -678,15 +745,25 @@ class AssistantQueryService(
         // 按序号排序（SQLite 从 1 开始）：第 5 列才是统计金额；写错列会按备注排序。
         val order = if (sort == "amount") "5 DESC,r.occurred_at DESC,r.id DESC" else "r.occurred_at DESC,r.id DESC"
         val rows = JSONArray()
+        val displayedAmount = if (f.reviewOnly) "r.amount" else amount
         store.readableDatabase.rawQuery(
-            "SELECT r.id,r.merchant,r.category,r.note,$amount,r.direction,r.occurred_at,r.state FROM records r " +
+            "SELECT r.id,r.merchant,r.category,r.note,$displayedAmount,r.direction,r.occurred_at,r.state," +
+                "r.refund_amount,r.refund_original,r.refund_mode,r.reason FROM records r " +
                 "WHERE $condition$extra ORDER BY $order LIMIT $limit",
             args.toTypedArray(),
         ).use { c ->
             while (c.moveToNext()) rows.put(JSONObject().put("id", c.getLong(0)).put("merchant", c.getString(1))
                 .put("category", c.getString(2)).put("note", c.getString(3))
-                .put("amount", c.getLong(4)).put("direction", c.getString(5))
-                .put("occurredAt", c.getLong(6)).put("state", c.getString(7)))
+                // 首页用未知金额表示尚待核实，不能被统计用的 COALESCE 改成零元。
+                .put("amount", if (c.isNull(4)) JSONObject.NULL else c.getLong(4)).put("direction", c.getString(5))
+                .put("occurredAt", c.getLong(6)).put("state", c.getString(7)).apply {
+                    if (!c.isNull(8)) put("refunded", c.getLong(8))
+                    if (!c.isNull(9)) put("originalAmount", c.getLong(9))
+                    if (f.reviewOnly) {
+                        put("refundMode", c.getString(10))
+                        put("reason", c.getString(11))
+                    }
+                })
         }
         return rows
     }
@@ -697,7 +774,7 @@ class AssistantQueryService(
         .put("merchant", f.merchant ?: JSONObject.NULL).put("keyword", f.keyword ?: JSONObject.NULL)
         .put("accountUid", f.accountUid ?: JSONObject.NULL)
         .put("amountMin", f.amountMin ?: JSONObject.NULL).put("amountMax", f.amountMax ?: JSONObject.NULL)
-        .put("tags", JSONArray(f.tags)).put("reimbursement", f.reimbursement)
+        .put("tags", JSONArray(f.tags)).put("reimbursement", f.reimbursement).put("refund", f.refund)
         .put("exclude", JSONArray(f.exclude))
         .put("state", if (f.reviewOnly) "review" else "posted")
         // 下一轮追问的继承源：只含用户可见条件，不含内部标识。
@@ -708,7 +785,7 @@ class AssistantQueryService(
             .put("account", f.accountName ?: "")
             .put("amountMin", f.amountMin ?: JSONObject.NULL)
             .put("amountMax", f.amountMax ?: JSONObject.NULL)
-            .put("tags", JSONArray(f.tags)).put("reimbursement", f.reimbursement)
+            .put("tags", JSONArray(f.tags)).put("reimbursement", f.reimbursement).put("refund", f.refund)
             .put("exclude", JSONArray(f.exclude))
             .put("state", if (f.reviewOnly) "review" else ""))
 
@@ -763,9 +840,11 @@ class AssistantQueryService(
         // 趋势图最多 60 个桶（约 5 年按月或 14 个月按周），再长就不适合在一屏里看。
         const val MAX_TREND_BUCKETS = 60
         // 白名单键：未知参数一律丢弃，防止模型塞入任意筛选表达式。
+        val STATISTICAL_TOOLS = setOf("ledger_summary", "ledger_breakdown", "ledger_compare", "ledger_trend")
+        val PERIOD_KEYS = setOf("from", "through", "period", "days", "months")
         val ARG_KEYS = setOf(
             "period", "from", "through", "direction", "category", "merchant", "keyword", "account",
-            "amountMin", "amountMax", "tags", "reimbursement", "state", "days", "months", "exclude",
+            "amountMin", "amountMax", "tags", "reimbursement", "state", "days", "months", "exclude", "refund",
         )
     }
 }

@@ -14,7 +14,7 @@ import org.json.JSONObject
 class AssistantController(private val app: LedgerApp) {
     val settings by lazy { AssistantSettings(app) }
     val sessions by lazy { AssistantSessionStore(app) }
-    private val query by lazy { AssistantQueryService(app.store) }
+    private val query by lazy { AssistantQueryService(app.store, monthlyLimit = { app.monthlyBudget.cents() }) }
     // 测试可替换为假传输。
     @Volatile var transport: AssistantTransport = HttpAssistantTransport()
 

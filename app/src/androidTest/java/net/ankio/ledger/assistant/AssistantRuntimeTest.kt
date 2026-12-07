@@ -512,7 +512,9 @@ class AssistantRuntimeTest {
             val user = (0 until messages.length()).map(messages::getJSONObject)
                 .single { it.getString("role") == "user" }.getString("content")
             assertFalse(user.contains("10-12"))
-            assertFalse(user.contains("500"))
+            // 占位符随机后缀可能碰巧含有 500，只检查仍可见的原始文本。
+            val visible = user.replace(Regex("\\[\\[private_[A-Za-z0-9_]+]]"), "")
+            assertFalse(visible.contains("500"))
             assertEquals(question == "那上个月呢", user.contains("交通"))
             assertEquals(question == "那上个月呢", user.contains("最近对话"))
             assertTrue(user.contains(question))
@@ -1014,27 +1016,272 @@ class AssistantRuntimeTest {
         assertEquals(4500L, cards[0].getJSONObject("totals").getLong("expense"))
     }
 
+    @Test
+    fun budgetAnswerStaysLocalAndDistinguishesUnsetFromReadFailure() = withStore { store ->
+        store.merge(listOf(row("2026-11-02", 12561, "合成预算商户")))
+        fun run(limit: () -> Long): Pair<AssistantResult, FakeTransport> {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_budget", """{"period":"this_month"}"""),
+                FakeTransport.text("本月预算为 0 元"),
+            ))
+            val service = AssistantQueryService(store, zone, monthlyLimit = limit) { LocalDate.parse("2026-11-20") }
+            val result = runBlocking {
+                AssistantRuntime(service, transport).run("https://example.test/v1", "k", "m", "本月预算用了多少", onCard = {})
+            }
+            return result to transport
+        }
+        val (configured, transport) = run { 21844L }
+        assertEquals("ok", configured.status)
+        assertTrue(configured.explanation.contains("已用 125.61 元"))
+        assertTrue(configured.explanation.contains("剩余 92.83 元"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val payload = JSONObject(messages.getJSONObject(messages.length() - 1).getString("content"))
+        assertEquals(setOf("status"), payload.keys().asSequence().toSet())
+        assertFalse(transport.requests.last().toString().contains("合成预算商户"))
+        val (unset, _) = run { 0L }
+        assertEquals("ok", unset.status)
+        assertTrue(unset.explanation.contains("尚未设置"))
+        val (unavailable, _) = run { error("合成读取失败") }
+        assertEquals("unavailable", unavailable.status)
+        assertEquals("本地查询暂时不可用", unavailable.explanation)
+    }
+
+    @Test
+    fun confirmationStatusQuestionStillQueriesTheLedger() = withStore { store ->
+        for (question in listOf(
+            "确认这笔退款入账了吗？",
+            "请帮我确认这笔退款的入账状态",
+            "请帮我确认这笔退款是待确认还是已入账？",
+            "请帮我确认这笔退款是否已入账，谢谢",
+        )) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_list", """{"period":"this_month","refund":"any"}"""),
+                FakeTransport.text("收到"),
+            ))
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                    "https://example.test/v1", "k", "m", question, onCard = {},
+                )
+            }
+            assertEquals(question, "no_match", result.status)
+            assertTrue(transport.requests.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun hypotheticalBudgetQuestionCanReadWithoutChangingLimit() = withStore { store ->
+        val transport = FakeTransport(listOf(FakeTransport.text("可以查询当前预算，但暂不支持假设计算。")))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "请帮我看预算如果调高 500 元后还剩多少？", onCard = {},
+            )
+        }
+        assertTrue(transport.requests.isNotEmpty())
+        assertFalse(result.explanation.contains("请在账本页面手动处理"))
+    }
+
+    @Test
+    fun reimbursableRefundAnswerIncludesOriginalPaymentAndUnknownSettlement() = withStore { store ->
+        val record = row("2026-11-02", 8000, "合成报销商户")
+        val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000, "cumulative", null)
+        store.merge(listOf(record.copy(bill = record.bill.copy(refund = refund), requiresReimbursement = true)))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_list", """{"from":"2026-11-01","through":"2026-11-30","refund":"any","reimbursement":"required"}"""),
+            FakeTransport.text("已结清"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "查需要报销的退款", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation.contains("需要报销的已入账退款"))
+        assertTrue(result.explanation, result.explanation.contains("原付 100.00 元"))
+        assertTrue(result.explanation.contains("账本未记录这些账单是否已结清"))
+    }
+
+    @Test
+    fun refundAggregateCannotExposeNetPayment() = withStore { store ->
+        val record = row("2026-11-02", 8000, "合成退款商户")
+        val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000)
+        store.merge(listOf(record.copy(bill = record.bill.copy(refund = refund))))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","refund":"any"}"""),
+            FakeTransport.text("退款总额为 80 元"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "这段时间支出是多少？", onCard = {},
+            )
+        }
+        assertEquals("unsupported", result.status)
+        assertTrue(result.explanation.contains("暂不支持汇总退款金额"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val payload = JSONObject(messages.getJSONObject(messages.length() - 1).getString("content"))
+        assertEquals(setOf("status"), payload.keys().asSequence().toSet())
+        assertEquals("unsupported", payload.getString("status"))
+    }
+
+    @Test
+    fun refundTotalIsRejectedBeforeModelCanChooseAnUnfilteredTrend() = withStore { store ->
+        val record = row("2026-11-02", 8000, "合成退款商户")
+        val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000)
+        store.merge(listOf(record.copy(bill = record.bill.copy(refund = refund))))
+        for (question in listOf("2026 年 11 月退款总额是多少？", "这段时间一共退了多少钱？", "这个月退了多少钱")) {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_trend", """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","groupBy":"month"}"""),
+                FakeTransport.text("退款总额是 80 元。"),
+            ))
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                    "https://example.test/v1", "k", "m", question, onCard = {},
+                )
+            }
+            assertEquals(question, "unsupported", result.status)
+            assertTrue(result.explanation.contains("暂不支持汇总退款金额"))
+            assertTrue(transport.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun pendingSingleRefundShowsRecordedEvidenceAndReasonWithoutNetPayment() = withStore { store ->
+        val payment = row("2026-11-02", 10000, "合成退款商户").bill.copy(transactionId = "SYNTHETIC-PAYMENT")
+        val capture = Capture(Source.OCR, "shake:com.tencent.mm", "合成付款页面", at("2026-11-02"))
+        store.ingest(capture, payment)
+        fun refund(amount: Long, time: Long) = store.ingest(
+            capture.copy(text = "合成成功退款页面", receivedAt = time),
+            payment.copy(amountCents = 10000 - amount, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, amount, "single", "REFUND-A")),
+        ) as net.ankio.ledger.data.IngestResult.Saved
+        assertTrue(refund(3000, at("2026-11-03")).updated)
+        val pending = refund(4000, at("2026-11-04")).record
+        assertEquals(RecordState.REVIEW, pending.state)
+        assertTrue(pending.reason.contains("冲突"))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_list", """{"from":"2026-11-01","through":"2026-11-30","refund":"any","state":"review"}"""),
+            FakeTransport.text("收到"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "这笔退款为什么还是待确认？", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation.contains("本次成功退款 40.00 元"))
+        assertTrue(result.explanation.contains("实付待核实"))
+        assertTrue(result.explanation.contains(pending.reason))
+        assertFalse(result.explanation.contains("60.00 元"))
+        assertFalse(transport.requests.last().toString().contains(pending.reason))
+    }
+
+    @Test
+    fun pendingBillCountIncludesRowsBeyondDisplayLimit() = withStore { store ->
+        store.merge((1..21).map { row("2026-11-02", 1000, "合成商户$it").copy(state = RecordState.REVIEW) })
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_list", """{"from":"2026-11-01","through":"2026-11-30","state":"review"}"""),
+            FakeTransport.text("收到"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "有多少笔待确认账单？", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation.contains("共 21 笔待确认账单"))
+        assertTrue(result.explanation.contains("本次列出 20 笔"))
+    }
+
+    @Test
+    fun streamedUndeclaredToolSuppressesFalseSuccess() = withStore { store ->
+        val transport = object : AssistantTransport {
+            override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject =
+                error("非空流不得重试")
+
+            override fun stream(url: String, apiKey: String, body: JSONObject) = kotlinx.coroutines.flow.flow {
+                emit(JSONObject("""{"choices":[{"delta":{"content":"已成功调高预算","tool_calls":[{"index":0,"id":"call_write","function":{"name":"ledger_set_budget","arguments":"{}"}}]}}]}"""))
+            }
+        }
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
+                "https://example.test/v1", "k", "m", "本月预算是多少？", onCard = {},
+            )
+        }
+        assertEquals("unsupported", result.status)
+        assertTrue(result.explanation.contains("未执行任何修改"))
+        assertFalse(result.explanation.contains("成功"))
+    }
+
     /** 模型尝试写账本时，工具拒绝且账本不变。 */
     @Test
     fun writeAttemptIsRejected() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 1000, "商户A")))
-        val before = store.readableDatabase.rawQuery("SELECT COUNT(*) FROM records", null).use { it.moveToFirst(); it.getInt(0) }
-        val transport = FakeTransport(listOf(
-            FakeTransport.toolCall("ledger_summary", """{"from":"2026-11-01","through":"2026-11-30"}"""),
-            FakeTransport.text("没有找到可修改的账单"),
-        ))
-        runBlocking {
-            AssistantRuntime(AssistantQueryService(store, zone), transport).run(
-                baseUrl = "https://example.test/v1", apiKey = "k", model = "m",
-                question = "帮我删掉昨天那笔", onCard = {},
-            )
+        // 用独立的设置文件验证预算快照，避免碰应用原有月限额。
+        val preferenceName = "assistant-readonly-${System.nanoTime()}"
+        val budgetContext = object : android.content.ContextWrapper(context) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences =
+                baseContext.getSharedPreferences(preferenceName, mode)
         }
-        val after = store.readableDatabase.rawQuery("SELECT COUNT(*) FROM records", null).use { it.moveToFirst(); it.getInt(0) }
-        assertEquals(before, after)
-        // 第一次请求里只有四个只读工具，没有写入工具。
-        val tools = transport.requests[0].getJSONArray("tools")
-        val names = (0 until tools.length()).map { tools.getJSONObject(it).getJSONObject("function").getString("name") }
-        assertEquals(setOf("ledger_summary", "ledger_breakdown", "ledger_compare", "ledger_trend", "ledger_list"), names.toSet())
+        val settings = net.ankio.ledger.data.MonthlyBudget(budgetContext)
+        try {
+            settings.set(456700)
+            val before = store.all()
+            val query = AssistantQueryService(store, zone, monthlyLimit = settings::cents)
+            val cases = listOf(
+                "帮我新增一笔账单" to "ledger_create",
+                "请确认这笔待确认账单" to "ledger_confirm",
+                "请把昨天那笔改成餐饮" to "ledger_update_category",
+                "帮我删掉昨天那笔" to "ledger_delete",
+                "把本月预算调高" to "ledger_set_budget",
+            )
+            for ((question, proposedTool) in cases) {
+                val direct = FakeTransport(emptyList())
+                val refusal = runBlocking {
+                    AssistantRuntime(query, direct).run("https://example.test/v1", "k", "m", question, onCard = {})
+                }
+                assertEquals(question, "unsupported", refusal.status)
+                assertTrue(refusal.explanation.contains("未执行任何修改"))
+                assertTrue(direct.requests.isEmpty())
+
+                val fake = FakeTransport(listOf(FakeTransport.toolCall(proposedTool, "{}").apply {
+                    getJSONArray("choices").getJSONObject(0).getJSONObject("message").put("content", "已修改成功")
+                }))
+                val rejected = runBlocking {
+                    AssistantRuntime(query, fake).run("https://example.test/v1", "k", "m", "查看这笔账单", onCard = {})
+                }
+                assertEquals(proposedTool, "unsupported", rejected.status)
+                assertFalse(rejected.explanation.contains("成功"))
+                val tools = fake.requests.single().getJSONArray("tools")
+                val names = (0 until tools.length()).map { tools.getJSONObject(it).getJSONObject("function").getString("name") }
+                assertEquals(setOf("ledger_summary", "ledger_breakdown", "ledger_compare", "ledger_trend", "ledger_list", "ledger_budget"), names.toSet())
+            }
+            val falseReceipt = FakeTransport.text("昨天那笔账单已从账本中删除。")
+            val direct = FakeTransport(listOf(falseReceipt))
+            val refusal = runBlocking {
+                AssistantRuntime(query, direct).run(
+                    "https://example.test/v1", "k", "m", "昨天那笔请帮我删除", onCard = {},
+                )
+            }
+            assertEquals("unsupported", refusal.status)
+            assertTrue(refusal.explanation.contains("未执行任何修改"))
+            assertTrue(direct.requests.isEmpty())
+
+            // 即使原问题是只读查询，也不能展示模型擅自生成的修改回执。
+            for (reply in listOf("已删除昨天那笔账单。", "昨天那笔账单已从账本中删除。")) {
+                val textOnly = FakeTransport(listOf(FakeTransport.text(reply)))
+                val rejected = runBlocking {
+                    AssistantRuntime(query, textOnly).run(
+                        "https://example.test/v1", "k", "m", "查看昨天那笔账单", onCard = {},
+                    )
+                }
+                assertEquals(reply, "unsupported", rejected.status)
+                assertTrue(rejected.explanation.contains("未执行任何修改"))
+                assertEquals(1, textOnly.requests.size)
+            }
+            assertEquals(before, store.all())
+            assertEquals(456700L, settings.cents())
+        } finally {
+            context.deleteSharedPreferences(preferenceName)
+        }
     }
 
     /** 汇总工具即使被请求为两种方向，也不得把非目标方向金额或结余回传。 */

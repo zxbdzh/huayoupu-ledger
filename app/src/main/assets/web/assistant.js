@@ -64,7 +64,8 @@ const AssistantScreen = (() => {
 
   function close() {
     stopPolling();
-    bridge.assistantShowSession('');
+    // 普通浏览器也会经过关闭回调；有原生桥时仍需清除临时商户授权。
+    bridge?.assistantShowSession?.('');
   }
 
   function startPolling() {

@@ -95,6 +95,17 @@ class AssistantRuntime(
             var unsupportedTool = false
             // 内容类问题仍由本机回答；即使模型误用了统计工具，也不把统计当成商品或菜品明细。
             val suppressCards = isContentQuestion(question)
+            val asksByMonth = MONTHLY_REQUEST.containsMatchIn(intent)
+            val monthStarts = if (asksByMonth) MONTH_TO_DATE.findAll(intent).toList() else emptyList()
+            if (asksByMonth && (monthStarts.size > 1 || AMBIGUOUS_MONTH_TO_DATE.containsMatchIn(intent)) &&
+                !COMPARISON_REQUEST.containsMatchIn(intent)) {
+                return AssistantResult("needs_clarification", "这次要从哪个月份开始逐月统计？")
+            }
+            val monthStart = monthStarts.singleOrNull()
+            val monthlyRange = monthStart?.destructured?.let { (year, month) ->
+                queryService.monthToDate(year.toIntOrNull(), month.toInt())
+                    ?: return AssistantResult("invalid_filter", "起始月份不正确或晚于今天，请核对年份和月份。")
+            }
             val clearAccount = ALL_ACCOUNTS.matches(intent.trimEnd('。', '？', '?', '！', '!'))
             val followUp = clearAccount || isFollowUp(question)
             // 自带新主题或自带时间与统计谓词的完整问句都按新查询处理，旧分类、商户和金额门槛一律不带。
@@ -109,6 +120,20 @@ class AssistantRuntime(
             } else {
                 decision.metric
             }
+            val monthlyDirection = if (monthlyRange != null && metric != "balance") {
+                val expense = MONTHLY_EXPENSE.containsMatchIn(intent)
+                val income = "收入" in intent
+                when {
+                    expense && !income -> "expense"
+                    income && !expense -> "income"
+                    else -> null
+                }
+            } else null
+            val monthlyCategory = if (monthlyRange != null) {
+                // 仅固定「每月 / 逐月 + 分类 + 统计指标」的明确单分类问法，避免把排除词当成分类。
+                MONTHLY_CATEGORY.findAll(intent).toList().singleOrNull()?.groupValues?.get(1)
+                    ?.takeIf { it in topicNames }
+            } else null
             val queryPrevious = when {
                 !followUp -> null
                 metric == "balance" -> withoutDirection(
@@ -194,6 +219,15 @@ class AssistantRuntime(
                                 keys().asSequence().toList().filterNot { it in QUERY_PRESENTATION_KEYS }.forEach(::remove)
                             }
                             if (metric == "balance") remove("direction")
+                            if (tool.name == "ledger_trend" && monthlyRange != null) {
+                                // 工具仍负责选分类等筛选；月份和结束日以原问为准，不能被 this_month 缩短。
+                                TIME_KEYS.forEach(::remove)
+                                put("from", monthlyRange.first.toString())
+                                put("through", monthlyRange.second.toString())
+                                put("groupBy", "month")
+                                monthlyDirection?.let { put("direction", it) }
+                                monthlyCategory?.let { put("category", it) }
+                            }
                             // 用户明确说了口径、口径来自上一轮继承、或模型漏传/传了非法值时，
                             // 用本机判定的指标兜底；只有「本轮没指定、也没继承」时才信模型。
                             // 只有 baseline 且没有自定义基期才是金额月报；否则仍是普通对比，必须按本轮指标。
@@ -238,7 +272,9 @@ class AssistantRuntime(
                 val sessionId = UUID.randomUUID().toString()
                 runner.sessionService.createSession(SessionKey(APP_NAME, USER_ID, sessionId))
                 val prompt = replay(history, question, needsContext, redaction) +
-                    if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。" else ""
+                    if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。"
+                    else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
+                    else ""
                 val events = withTimeout(TIMEOUT_MS) {
                     runner.runAsync(
                         APP_NAME, USER_ID, sessionId,
@@ -254,6 +290,18 @@ class AssistantRuntime(
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
                     return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
+                }
+                // 逐月正文与证据采用同一查询结果，不能因模型漏列月份或卡片标记而丢失。
+                if (monthlyRange != null && !suppressCards && comparison == null &&
+                    !COMPARISON_REQUEST.containsMatchIn(question) && !ADVICE_REQUEST.containsMatchIn(question) &&
+                    !REASON_QUESTION.containsMatchIn(question)) {
+                    val trend = cards["trend"] ?: return if (toolsUsed.get() > MAX_TOOL_CALLS) {
+                        AssistantResult("failed", error = "查询步骤太多，换个更具体的问法试试")
+                    } else AssistantResult("needs_clarification", "这次没能核实各月金额，请重试逐月查询。")
+                    onCard(trend)
+                    val carry = trend.getJSONObject("detail").getJSONObject("carry")
+                    onCarry(JSONObject(carry.toString()).put("metric", metric))
+                    return AssistantResult("ok", monthlyAnswer(trend, metric, monthlyRange.second))
                 }
                 val budgetComparison = answeredBudget && ("预算" in question || "限额" in question)
                 if (comparisonCard == null && (comparison != null ||
@@ -392,6 +440,15 @@ class AssistantRuntime(
         }
         val scope = accountAndCategory(card)?.let { "，看的是$it" }.orEmpty()
         return "$fact。$range$scope。"
+    }
+
+    private fun monthlyAnswer(card: JSONObject, metric: String, today: LocalDate): String {
+        val end = LocalDate.parse(card.getString("through"))
+        val unfinished = if (end == today && today.dayOfMonth < today.lengthOfMonth()) {
+            "本月尚未结束，仅统计到今天。"
+        } else ""
+        val answer = statisticsAnswer(card, metric)
+        return "$answer${unfinished}金额为 0 且无账单的月份，表示本机无符合条件的账单；未记入账本的收支无法核实。"
     }
 
     private fun accountAndCategory(card: JSONObject): String? {
@@ -815,6 +872,11 @@ class AssistantRuntime(
         val METRIC_DENIAL = Regex(
             "(?:不要|不看|不用|不算|不需要|不必|免了|去掉|排除|(?<![类分区域级个性特识告])别(?:提|说|讲|算|看|给我?|再|统计|按))",
         )
+        val MONTH_TO_DATE = Regex("(?<![\\d年月日])(?:(\\d{4})\\s*年\\s*)?(\\d{1,2})\\s*月\\s*(?:起\\s*)?(?:(?:到|至)\\s*(?:现在|今天|今日)|至今)")
+        val AMBIGUOUS_MONTH_TO_DATE = Regex("\\d{1,2}\\s*月\\s*(?:或(?:者)?|还是)\\s*${MONTH_TO_DATE.pattern}")
+        val MONTHLY_REQUEST = Regex("每\\s*个?\\s*月|逐月|按月|分月")
+        val MONTHLY_EXPENSE = Regex("花费|开销|支出|花了多少")
+        val MONTHLY_CATEGORY = Regex("(?:${MONTHLY_REQUEST.pattern})\\s*([\\p{IsHan}A-Za-z0-9/]{2,24}?)(?:的)?\\s*(?:花费|开销|支出|收入|花了|有多少笔|多少笔)")
         val TIME_KEYS = listOf("from", "through", "period", "days", "months")
         val TIME_WORDS = listOf(
             "今天", "昨天", "前天", "本周", "这周", "上周", "本月", "这个月", "上月", "上个月",

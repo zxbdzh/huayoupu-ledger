@@ -28,6 +28,96 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class AssistantReportUiTest {
     @Test
+    fun monthlyTrendOpensOnlyTheSelectedMonthsMatchingRecords() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        check(!priorVision.hasApiKey) { "逐月界面测试必须在未配置密钥的隔离应用运行" }
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("逐月餐饮合成验收").getString("id")
+        val tag = "逐月验收${System.nanoTime().toString().takeLast(8)}"
+        fun seed(day: String, merchant: String, amount: Long, category: String = "餐饮") {
+            val at = LocalDate.parse(day).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "trend-ui-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, category, at, null, true, "", true),
+                state = RecordState.POSTED, tags = listOf(tag),
+            )).id
+        }
+        try {
+            seed("2026-07-12", "合成七月餐饮", 3000)
+            seed("2026-08-12", "合成八月餐饮", 5000)
+            seed("2026-10-15", "合成十月餐饮", 8000)
+            seed("2026-12-07", "合成截止日餐饮", 2000)
+            seed("2026-12-06", "合成交通", 9900, "交通")
+            seed("2026-12-08", "合成截止日后餐饮", 17600)
+            val query = AssistantQueryService(app.store).execute("ledger_trend", JSONObject()
+                .put("from", "2026-07-01").put("through", "2026-12-07").put("groupBy", "month")
+                .put("category", "餐饮").put("direction", "expense").put("tags", JSONArray().put(tag)))
+            val question = "7月起到现在，每个月餐饮花费多少钱"
+            val index = assistant.sessions.startTurn(session, question)
+            assistant.sessions.finishTurn(session, index, JSONObject().put("question", question)
+                .put("status", "ok").put("state", "completed")
+                .put("explanation", "统计范围：2026年7月1日到12月7日。本月尚未结束，仅统计到今天。")
+                .put("cards", JSONArray().put(query.getJSONObject("card"))))
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "vision-test", 0, "synthetic-test-key")
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val web = WebUiProbe(scenario)
+                web.await("window.LedgerUI && document.readyState === 'complete'", 45_000)
+                web.run("go('assistant')")
+                web.await("document.querySelector('.asst-stats-toggle')")
+                web.run("document.querySelector('.asst-stats-toggle').click()")
+                fun shot(name: String, sheetOpen: Boolean) {
+                    if (InstrumentationRegistry.getArguments().getString("reportScreenshots") != "true") return
+                    web.await("document.getElementById('sheet').open === $sheetOpen && !document.querySelector('#sheet.fluid-pending, #sheet.fluid-active')")
+                    // DOM 已就绪不代表入场动画结束，避免把尚未显现的内容当成验收画面。
+                    web.await("Array.from(document.querySelectorAll('.asst-turn')).every(el => getComputedStyle(el).opacity === '1')")
+                    web.run("window.reportPainted=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.reportPainted=true))")
+                    web.await("window.reportPainted")
+                    instrumentation.uiAutomation.executeShellCommand("screencap -p").use { pfd ->
+                        app.openFileOutput("$name.png", 0).use { out ->
+                            java.io.FileInputStream(pfd.fileDescriptor).copyTo(out)
+                        }
+                    }
+                }
+                assertEquals("6", web.value("document.querySelectorAll('button.asst-trend').length"))
+                // 展开入口出现时 WebView 仍可能在排首帧；先等实际可见和绘制，不放宽网格与触控尺寸要求。
+                web.await("!document.querySelector('.asst-stats-body').hidden && document.fonts.status === 'loaded'")
+                web.run("window.monthRowsPainted=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.monthRowsPainted=true))")
+                web.await("window.monthRowsPainted")
+                val monthLayout = web.value("JSON.stringify(Array.from(document.querySelectorAll('button.asst-trend')).map(el => ({display:getComputedStyle(el).display,height:el.getBoundingClientRect().height,minHeight:getComputedStyle(el).minHeight,transform:getComputedStyle(el).transform})))")
+                // WebView 浮点坐标可能把 48px 回成 47.999984px；仅容忍千分之一像素，不容忍实际缩小。
+                assertEquals(monthLayout, "true", web.value("Array.from(document.querySelectorAll('button.asst-trend')).every(el => getComputedStyle(el).display === 'grid' && parseFloat(getComputedStyle(el).minHeight) >= 48 && el.getBoundingClientRect().height + 0.001 >= 48)"))
+                assertEquals("¥0.00", web.text("document.querySelectorAll('.asst-trend .asst-amount')[2].textContent"))
+                val month = "document.querySelector('.asst-trend[aria-label=\"2026年12月账单依据\"]')"
+                web.run("$month.scrollIntoView({block:'center'})")
+                shot("assistant-w1-monthly-trend", sheetOpen = false)
+                web.run("$month.click()")
+                web.await("document.querySelectorAll('[data-category-record]').length===1")
+                assertEquals("合成截止日餐饮", web.text("document.querySelector('[data-category-record] b').textContent"))
+                assertTrue(web.text("document.querySelector('.sheet-copy').textContent").contains("12-07"))
+                shot("assistant-w1-month-evidence", sheetOpen = true)
+                web.run("closeSheet(false);document.querySelectorAll('button.asst-trend')[2].click()")
+                web.await("document.getElementById('sheet').open && document.querySelector('#sheet-content .empty-state')")
+                assertEquals("暂无账单", web.text("document.querySelector('#sheet-content .empty-state').textContent"))
+            }
+        } finally {
+            assistant.sessions.delete(session)
+            ids.forEach { app.store.delete(it) }
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            vision.clearApiKey()
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+        }
+    }
+
+    @Test
     fun reportOpensExactCategoryAndAllRecordsInWebView() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as LedgerApp

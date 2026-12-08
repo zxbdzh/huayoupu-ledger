@@ -387,13 +387,18 @@ const AssistantScreen = (() => {
       body = series.map((row) => {
         const amount = Number(income ? row.income : row.expense) || 0;
         const count = Number(income ? row.incomeCount : row.expenseCount) || 0;
-        return `<div class="asst-row asst-trend">
-          <span class="asst-name">${escapeHtml(row.label)}</span>
+        const values = `<span class="asst-name">${escapeHtml(row.label)}</span>
           <span class="asst-trend-bar" aria-hidden="true"><i style="width:${Math.round(amount / peak * 100)}%"></i></span>
           <span class="asst-amount">${money(amount)}</span>
-          <span class="asst-count">${count} 笔</span>
-        </div>`;
+          <span class="asst-count">${count} 笔</span>`;
+        if (!row.detail) return `<div class="asst-row asst-trend">${values}</div>`;
+        // 逐月明细沿用原查询筛选，不跳到会忽略分类的通用统计页。
+        const title = `${row.label}账单依据`;
+        const evidence = escapeHtml(JSON.stringify({ detail: row.detail, category: null, count, amount, title }));
+        // 通用证据按钮使用 flex；月份行须保留四列网格，否则金额横条会被挤没。
+        return `<button type="button" class="asst-row asst-trend asst-report-open" style="display:grid" aria-label="${escapeHtml(title)}" data-report-records="${evidence}">${values}</button>`;
       }).join('');
+      if (series.some((row) => row.detail)) hint = '点月份查看对应账单';
     } else if (card.kind === 'list') {
       body = (card.rows || []).map((row) => `<div class="asst-row is-list">
         ${categoryBadge(row.category || row.merchant || '其他', row.direction)}

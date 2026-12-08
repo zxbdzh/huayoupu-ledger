@@ -68,6 +68,15 @@ class AssistantQueryService(
         }
     }
 
+    /** 「某月起至今」用同一本机时钟解析；只有省略年份时才回推。 */
+    internal fun monthToDate(year: Int?, month: Int): Pair<LocalDate, LocalDate>? {
+        if (month !in 1..12 || (year != null && year !in 1800..2100)) return null
+        val end = today()
+        val candidate = LocalDate.of(year ?: end.year, month, 1)
+        val start = if (year == null && candidate > end) candidate.minusYears(1) else candidate
+        return if (start.year in 1800..2100 && start <= end) start to end else null
+    }
+
     /** 工具入口；[previous] 用于追问继承，[selection] 用于消歧后继续原查询。 */
     fun execute(tool: String, arguments: JSONObject, previous: JSONObject? = null, selection: JSONObject? = null): JSONObject = try {
         // 待确认记录可能缺金额，其状态只能用明细查询核对，不参与统计。
@@ -312,15 +321,23 @@ class AssistantQueryService(
         val groupBy = args.optString("groupBy", "month")
         if (groupBy !in setOf("week", "month")) throw IllegalArgumentException("趋势只能按周或按月分组")
         val byBucket = bucketTotals(f, groupBy)
-        if (byBucket.isEmpty()) return noMatch(f)
+        if (byBucket.isEmpty() && groupBy != "month") return noMatch(f)
         val series = JSONArray()
         for ((start, end) in buckets(f.from, f.through, groupBy)) {
             val totals = byBucket[bucketKey(start, groupBy)]
+            // 自然月用于分组，核对单月账单时必须沿用实际起止日及原筛选。
+            val actualFrom = if (groupBy == "month") maxOf(start, f.from) else start
+            val actualThrough = if (groupBy == "month") minOf(end, f.through) else end
             series.put(JSONObject()
                 .put("label", bucketLabel(start, end, groupBy))
-                .put("from", start.toString()).put("through", end.toString())
+                .put("from", actualFrom.toString()).put("through", actualThrough.toString())
                 .put("income", totals?.income ?: 0L).put("expense", totals?.expense ?: 0L)
-                .put("incomeCount", totals?.incomeCount ?: 0).put("expenseCount", totals?.expenseCount ?: 0))
+                .put("incomeCount", totals?.incomeCount ?: 0).put("expenseCount", totals?.expenseCount ?: 0)
+                .apply {
+                    if (groupBy == "month" && f.direction.isNotEmpty()) {
+                        put("detail", detailArgs(f.copy(from = actualFrom, through = actualThrough)))
+                    }
+                })
         }
         val card = JSONObject().put("kind", "trend").put("groupBy", groupBy)
             .put("direction", f.direction)

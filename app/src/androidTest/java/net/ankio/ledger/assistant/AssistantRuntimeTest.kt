@@ -82,6 +82,114 @@ class AssistantRuntimeTest {
         }
     }
 
+    @Test
+    fun monthToDateUsesTheQuestionRangeRatherThanModelPeriod() = withStore { store ->
+        store.merge(listOf(
+            row("2025-07-12", 4000, "较早餐饮"), row("2026-07-12", 3000, "七月餐饮"),
+            row("2026-08-12", 5000, "八月餐饮"), row("2026-10-15", 8000, "十月餐饮"),
+            row("2026-12-03", 2000, "十二月餐饮"), row("2026-12-03", 9900, "公交", category = "交通"),
+            row("2026-12-08", 7600, "截止日之后"),
+        ))
+        data class Case(val today: String, val start: String, val dateText: String, val args: String, val count: Int)
+        val cases = listOf(
+            Case("2026-12-07", "2026-07-01", "7月", """{"from":"7月","through":"2026-12-07"}""", 6),
+            Case("2027-02-10", "2026-07-01", "7月", """{"period":"this_month"}""", 8),
+            Case("2027-02-10", "2025-07-01", "2025 年 7 月", """{"from":"2026-07-01","through":"2027-02-10"}""", 20),
+        )
+        for ((today, start, dateText, args, count) in cases) {
+            val filters = JSONObject(args).put("category", "餐饮").put("direction", "expense").put("groupBy", "month")
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_trend", filters.toString()),
+                FakeTransport.text("每月餐饮支出如下。\n[[cards:trend]]"),
+            ))
+            val cards = mutableListOf<JSONObject>()
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse(today) }, transport).run(
+                    "https://example.test/v1", "synthetic-key", "test-model",
+                    "${dateText}起到现在，每个月餐饮花费多少钱", onCard = { cards += it },
+                )
+            }
+            assertEquals("$dateText / $today", "ok", result.status)
+            val card = cards.single()
+            assertEquals(start, card.getString("from"))
+            assertEquals(today, card.getString("through"))
+            val expectedRange = when (start to today) {
+                "2026-07-01" to "2026-12-07" -> "2026年7月1日到12月7日"
+                "2026-07-01" to "2027-02-10" -> "2026年7月1日到2027年2月10日"
+                else -> "2025年7月1日到2027年2月10日"
+            }
+            assertTrue(result.explanation, result.explanation.contains(expectedRange))
+            assertTrue(result.explanation, result.explanation.contains("未记入账本的收支无法核实"))
+            val series = card.getJSONArray("series")
+            assertEquals(count, series.length())
+            assertEquals(today, series.getJSONObject(count - 1).getString("through"))
+            val first = if (start == "2025-07-01") 4000L else 3000L
+            assertEquals(first, series.getJSONObject(0).getLong("expense"))
+            if (today == "2026-12-07") {
+                assertEquals(listOf(3000L, 5000L, 0L, 8000L, 0L, 2000L),
+                    (0 until count).map { series.getJSONObject(it).getLong("expense") })
+            }
+        }
+    }
+
+    @Test
+    fun monthToDateShowsEveryMonthAndExactLocalEvidenceWithoutModelText() = withStore { store ->
+        store.merge(listOf(
+            row("2026-07-12", 3000, "七月餐饮"), row("2026-08-12", 5000, "八月餐饮"),
+            row("2026-10-15", 8000, "十月餐饮"), row("2026-12-07", 2000, "截止当天餐饮"),
+            row("2026-12-06", 9000, "非餐饮账单", category = "交通"), row("2026-12-08", 8000, "截止日之后"),
+        ))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month","category":"交通","direction":"income"}"""),
+            FakeTransport.text("每月餐饮支出如下。"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(query, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model",
+                "7月起到现在，每个月餐饮花费多少钱", onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", result.status)
+        assertTrue(result.explanation, result.explanation.contains("2026年7月1日到12月7日"))
+        assertTrue(result.explanation, result.explanation.contains("本月尚未结束"))
+        assertTrue(result.explanation, result.explanation.contains("无符合条件的账单"))
+        val series = cards.single().getJSONArray("series")
+        for ((offset, yuan) in listOf(30, 50, 0, 80, 0, 20).withIndex()) {
+            assertTrue(result.explanation, result.explanation.contains("${offset + 7}月支出${yuan}.00 元"))
+            val bucket = series.getJSONObject(offset)
+            val detail = bucket.getJSONObject("detail")
+            val evidence = query.reportRecords(detail, null, 0, 0)
+            assertEquals(yuan * 100L, evidence.getLong("amount"))
+            assertEquals(if (yuan == 0) 0 else 1, evidence.getInt("count"))
+            if (offset == 5) {
+                assertEquals("2026-12-07", bucket.getString("through"))
+                assertEquals("截止当天餐饮", evidence.getJSONArray("records").getJSONObject(0).getString("merchant"))
+            }
+        }
+        assertFalse(transport.requests.last().toString().contains("截止当天餐饮"))
+    }
+
+    @Test
+    fun monthlyRangeDoesNotClaimUnverifiedDatesOrInventAmounts() = withStore { store ->
+        val cases = listOf(
+            "13月起到现在，每个月餐饮花费多少钱" to "invalid_filter",
+            "2027年7月起到现在，每个月餐饮花费多少钱" to "invalid_filter",
+            "7月或8月到现在，每个月餐饮花费多少钱" to "needs_clarification",
+        )
+        for ((question, expected) in cases) {
+            val transport = FakeTransport(emptyList())
+            val result = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport)
+                    .run("https://example.test/v1", "synthetic-key", "test-model", question,
+                        onCard = { error("未核实日期不应生成卡片") })
+            }
+            assertEquals(question, expected, result.status)
+            assertTrue(question, transport.requests.isEmpty())
+        }
+    }
+
     /** 明细用本地文字回答，模型只收到固定状态。 */
     @Test
     fun ledgerDetailsStayLocalAndToolReturnsOnlyStatus() = withStore { store ->

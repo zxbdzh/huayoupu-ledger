@@ -29,10 +29,6 @@ object AssistantOutbound {
     private val MESSAGE_KEYS = setOf("role", "content", "tool_calls", "tool_call_id")
 
     private val toolStatuses = setOf("ok", "no_match", "needs_clarification", "invalid_filter", "unsupported", "unavailable")
-    private val categoryHint = "分类不存在，可用一级分类：" +
-        (net.ankio.ledger.data.CategoryCatalog.expense + net.ankio.ledger.data.CategoryCatalog.income)
-            .joinToString("、") { it.name }
-
     fun request(
         model: String,
         request: LlmRequest,
@@ -100,6 +96,8 @@ object AssistantOutbound {
         val payload = toolPayload(
             result.name, result.response["status"] as? String, card,
             result.response["message"] as? String, requiredMetric,
+            (result.response["feedbackCode"] as? Number)?.toInt(),
+            (result.response["needsConfirmation"] as? Boolean) == true,
         )
         val id = result.id ?: result.name
         return JSONObject().put("role", "tool").put("tool_call_id", id)
@@ -113,18 +111,40 @@ object AssistantOutbound {
         card: JSONObject?,
         message: String? = null,
         requiredMetric: String = "amount",
+        feedbackCode: Int? = null,
+        needsConfirmation: Boolean = false,
     ): Map<String, Any> {
         val safeStatus = status?.takeIf { it in toolStatuses } ?: "unavailable"
-        val payload = mutableMapOf<String, Any>("status" to safeStatus)
-        // 失败提示可能回显敏感筛选词；只发送可信的通用规则提示，不转发原始错误文字。
-        if (safeStatus in setOf("invalid_filter", "no_match", "unavailable")) {
-            val safeMessage = when {
-                safeStatus == "unavailable" -> "本地查询暂时不可用"
-                safeStatus == "no_match" -> "没有找到符合条件的记录，请检查筛选条件"
-                safeStatus == "invalid_filter" && message?.contains("可用一级分类") == true -> categoryHint
-                else -> "查询条件无效，请检查日期、金额、分类或关键词"
+        val payload = linkedMapOf<String, Any>("status" to safeStatus)
+        if (safeStatus == "invalid_filter") {
+            // 数字反馈码只承载错误类型，原始查询内容不会随消息回传。
+            payload["feedbackCode"] = feedbackCode?.takeIf { it in 1..7 } ?: when {
+                message?.contains("可用一级分类") == true -> 1
+                message?.contains("日期") == true || message?.contains("周期") == true || message?.contains("天数") == true || message?.contains("月数") == true -> 2
+                message?.contains("分组") == true || message?.contains("条数") == true || message?.contains("排序") == true -> 3
+                message?.contains("金额") == true -> 4
+                message?.contains("商户") == true -> 5
+                message?.contains("账户") == true -> 6
+                else -> 7
             }
-            payload["message"] = safeMessage
+        }
+        if (needsConfirmation && safeStatus == "needs_clarification") {
+            payload["message"] = "请等待用户确认，不要改用宽范围查询或其他工具绕过确认。"
+        }
+        if (safeStatus in setOf("invalid_filter", "no_match", "unavailable")) {
+            payload["message"] = when (safeStatus) {
+                "unavailable" -> "本地查询暂时不可用"
+                "no_match" -> "没有找到符合条件的记录，请检查筛选条件"
+                else -> when (payload["feedbackCode"]) {
+                    1 -> "分类不存在，请重新查询。"
+                    2 -> "日期无效，核对日期格式、先后及周期。"
+                    3 -> "分组、条数或排序无效，请按工具声明修正。"
+                    4 -> "金额条件无效，请核对金额范围。"
+                    5 -> "商户未匹配，请检查商户条件。"
+                    6 -> "账户未匹配，请检查账户条件。"
+                    else -> "查询条件无效，请检查筛选条件。"
+                }
+            }
         }
         if (safeStatus != "ok" || card == null) return payload
         val kind = card.opt("kind") as? String ?: return payload

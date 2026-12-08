@@ -9,6 +9,7 @@ import net.ankio.ledger.core.ParsedBill
 import net.ankio.ledger.core.RecordState
 import net.ankio.ledger.core.Source
 import net.ankio.ledger.data.LedgerRecord
+import net.ankio.ledger.data.LedgerReadView
 import net.ankio.ledger.data.LedgerStore
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -190,6 +191,268 @@ class AssistantRuntimeTest {
         }
     }
 
+    /** 模型修正查询时可以换工具，旧参数错误不能覆盖后续真实成功结果。 */
+    @Test
+    fun repairedQueryCanSwitchToolsWithoutKeepingTheOldError() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 3000, "合成小馆")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_breakdown", """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","direction":"expense","category":"餐饮"}""", "call_2"),
+            FakeTransport.text("本月餐饮支出 30.00 元"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月餐饮花了多少", onCard = {},
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        assertTrue(result.explanation, result.explanation.contains("30.00 元"))
+        assertFalse(result.explanation.contains("分组"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val results = (0 until messages.length()).map(messages::getJSONObject)
+            .filter { it.optString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+        assertEquals(listOf("invalid_filter", "ok"), results.map { it.getString("status") })
+        assertEquals(3000L, results.last().getJSONObject("summary").getJSONObject("totals").getLong("expense"))
+        assertFalse(results.toString().contains("合成小馆"))
+    }
+
+    @Test
+    fun invalidFilterCannotBeClearedByDroppingCategory() = withStore { store ->
+        store.merge(listOf(
+            row("2026-12-02", 3000, "合成小馆"),
+            row("2026-12-03", 6000, "合成地铁", category = "交通"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_breakdown", """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","direction":"expense"}""", "call_2"),
+            FakeTransport.text("本月餐饮支出 90.00 元\n[[cards:summary]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月餐饮花了多少", onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "invalid_filter", result.status)
+        assertTrue(result.explanation, result.explanation.contains("分组"))
+        assertFalse(result.explanation.contains("90.00"))
+        assertTrue(cards.isEmpty())
+        val messages = transport.requests.last().getJSONArray("messages")
+        val results = (0 until messages.length()).map(messages::getJSONObject)
+            .filter { it.optString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+        assertEquals(listOf("invalid_filter", "invalid_filter"), results.map { it.getString("status") })
+        assertTrue(results.none { it.has("summary") })
+    }
+
+    @Test
+    fun repairsRespectOriginalQuestionAndOnlySendNecessaryStatistics() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 2000, "合成上月小馆"),
+            row("2026-12-02", 3000, "合成本月小馆"),
+            row("2026-12-03", 6000, "合成地铁", category = "交通"),
+        ))
+        fun replay(question: String, first: Pair<String, String>, next: Pair<String, String>): Pair<String, Boolean> {
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall(first.first, first.second),
+                FakeTransport.toolCall(next.first, next.second, "call_2"),
+                FakeTransport.text("查到了"),
+            ))
+            val answer = runBlocking {
+                AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                    "https://example.test/v1", "synthetic-key", "test-model", question, onCard = {},
+                )
+            }
+            val messages = transport.requests.last().getJSONArray("messages")
+            val results = (0 until messages.length()).map(messages::getJSONObject)
+                .filter { it.optString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+            assertEquals("invalid_filter", results.first().getString("status"))
+            return answer.status to results.last().has("summary")
+        }
+        val results = mapOf(
+            "两次均漏掉原问分类" to replay("这个月餐饮花了多少",
+                "ledger_breakdown" to """{"period":"this_month","direction":"expense","groupBy":"invalid"}""",
+                "ledger_summary" to """{"period":"this_month","direction":"expense"}"""),
+            "换成比较时多查一期" to replay("这个月餐饮花了多少",
+                "ledger_breakdown" to """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}""",
+                "ledger_compare" to """{"period":"this_month","direction":"expense","category":"餐饮","baseFrom":"2026-11-01","baseThrough":"2026-11-07"}"""),
+            "内容问句改查商户统计" to replay("这个月我都吃了什么",
+                "ledger_list" to """{"period":"this_month","category":"餐饮","sort":"invalid"}""",
+                "ledger_breakdown" to """{"period":"this_month","category":"餐饮","groupBy":"merchant"}"""),
+            "上月日期合法修正" to replay("上月餐饮花了多少",
+                "ledger_breakdown" to """{"from":"2026-11-01","direction":"expense","category":"餐饮","groupBy":"category"}""",
+                "ledger_summary" to """{"period":"last_month","direction":"expense","category":"餐饮"}"""),
+        )
+        assertEquals(mapOf(
+            "两次均漏掉原问分类" to ("invalid_filter" to false),
+            "换成比较时多查一期" to ("invalid_filter" to false),
+            "内容问句改查商户统计" to ("ok" to false),
+            "上月日期合法修正" to ("ok" to true),
+        ), results)
+    }
+
+    /** 工具没有覆盖逐月目标时，只反馈缺口，让下一次模型响应自行选择工具。 */
+    @Test
+    fun missingMonthlyEvidenceReturnsGoalFeedbackBeforeFinishing() = withStore { store ->
+        store.merge(listOf(row("2026-07-12", 3000, "合成七月"), row("2026-12-02", 2000, "合成十二月")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","category":"餐饮","direction":"expense"}"""),
+            FakeTransport.text("本月花了20元"),
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month","category":"餐饮","direction":"expense"}""", "call_2"),
+            FakeTransport.text("已核对逐月结果"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "7月起到现在，每个月餐饮花费多少钱",
+                onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        assertEquals(4, transport.requests.size)
+        assertEquals("trend", cards.single().getString("kind"))
+        assertEquals(6, cards.single().getJSONArray("series").length())
+        assertTrue(result.explanation, result.explanation.contains("7月支出30.00 元"))
+        val system = transport.requests[2].getJSONArray("messages").getJSONObject(0).getString("content")
+        assertTrue(system, system.contains("本机今天：2026-12-07"))
+        assertTrue(system, system.contains("尚缺逐月结果"))
+        assertFalse(transport.requests.last().toString().contains("合成七月"))
+    }
+
+    /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */
+    @Test
+    fun keywordEstimateNeedsAppConfirmationBeforeAnyAmountLeavesThePhone() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 1200, "合成外卖甲"), row("2026-12-03", 1800, "合成乙", note = "外卖"),
+            row("2026-12-04", 6000, "合成堂食"), row("2026-12-05", 9000, "合成不明餐饮")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","category":"外卖","direction":"expense"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","keyword":"外卖","direction":"expense"}""", "call_2"),
+            FakeTransport.text("用户已同意，外卖花了30元"),
+        ))
+        val choices = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月外卖花了多少",
+                onCard = { error("未同意不得展示金额卡") }, onChoice = { choices += it },
+            )
+        }
+        assertEquals(result.explanation, "needs_clarification", result.status)
+        assertEquals("estimate", choices.single().getString("field"))
+        assertTrue(result.explanation, result.explanation.contains("可能遗漏"))
+        assertFalse(result.explanation.contains("30"))
+        val messages = transport.requests.last().getJSONArray("messages")
+        val sent = (0 until messages.length()).map(messages::getJSONObject)
+            .filter { it.optString("role") == "tool" }.joinToString()
+        assertFalse(sent.contains("3000"))
+        assertFalse(sent.contains("1200"))
+        assertFalse(sent.contains("合成"))
+    }
+
+    /** 每种漏传都能命中范围外的同关键词账单，确认按钮不能替模型扩大范围。 */
+    @Test
+    fun retryEstimatePreservesFiltersBeforeConsentAndOnReplay() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "工资账户", amountCents = 0)
+        val other = net.ankio.ledger.data.LedgerAccount(name = "日用账户", amountCents = 0)
+        store.merge(listOf(
+            row("2026-10-04", 2700, "合成外卖基期").copy(accountUid = salary.uid),
+            row("2026-11-02", 1200, "合成外卖甲").copy(accountUid = salary.uid),
+            row("2026-11-03", 1800, "合成外卖乙").copy(accountUid = salary.uid),
+            row("2026-11-04", 2200, "合成外卖其他账户").copy(accountUid = other.uid),
+            row("2026-11-05", 2300, "合成外卖交通", category = "交通").copy(accountUid = salary.uid),
+            row("2026-12-02", 2600, "合成外卖其他月份").copy(accountUid = salary.uid),
+            row("2026-11-06", 500, "合成外卖低额").copy(accountUid = salary.uid),
+            row("2026-11-07", 5000, "合成外卖高额").copy(accountUid = salary.uid),
+            row("2026-11-08", 2000, "合成外卖排除").copy(accountUid = salary.uid),
+        ), listOf(salary, other))
+        val service = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val first = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
+            .put("direction", "expense").put("category", "餐饮").put("account", "工资账户")
+            .put("amountMin", 1000).put("amountMax", 4000)
+            .put("exclude", org.json.JSONArray().put("排除")).put("groupBy", "invalid")
+        val outcomes = linkedMapOf<String, String>()
+        for (omitted in listOf("日期", "category", "account", "amountMin", "amountMax", "exclude",
+            "额外基期", "未知分类漏账户", "未知分类换关键词", "未知分类保留范围", "完整筛选")) {
+            val unknownCategory = omitted.startsWith("未知分类")
+            val initial = JSONObject(first.toString()).apply {
+                if (unknownCategory) put("category", "外卖")
+            }
+            val retry = JSONObject(first.toString()).apply {
+                remove("groupBy")
+                put("keyword", if (omitted == "未知分类换关键词") "合成" else "外卖")
+                if (unknownCategory) remove("category")
+                if (omitted == "未知分类漏账户") remove("account")
+                if (omitted == "日期") put("through", "2026-12-07") else remove(omitted)
+                if (omitted == "额外基期") put("baseFrom", "2026-10-01").put("baseThrough", "2026-10-31")
+            }
+            val nextTool = if (omitted == "额外基期") "ledger_compare" else "ledger_summary"
+            val transport = FakeTransport(listOf(
+                FakeTransport.toolCall("ledger_breakdown", initial.toString()),
+                FakeTransport.toolCall(nextTool, retry.toString(), "call_2"),
+                FakeTransport.text("用户已同意，可以估算"),
+            ))
+            val choices = mutableListOf<JSONObject>()
+            val runtime = AssistantRuntime(service, transport)
+            val question = if (unknownCategory) "上月工资账户外卖花了多少" else "上月工资账户餐饮里外卖花了多少"
+            val proposed = runBlocking {
+                runtime.run("https://example.test/v1", "synthetic-key", "test-model", question,
+                    onCard = { error("未同意不得展示金额卡") }, onChoice = { choices += it })
+            }
+            outcomes[omitted] = proposed.status + "/" + choices.size
+            val messages = transport.requests.last().getJSONArray("messages")
+            val payloads = (0 until messages.length()).map(messages::getJSONObject)
+                .filter { it.optString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+            assertTrue(payloads.toString(), payloads.all { !it.has("summary") })
+            if (omitted == "完整筛选" && choices.size == 1) {
+                val selection = JSONObject(choices.single().toString())
+                    .put("estimate", AssistantQueryService.ESTIMATE_CHOICES.first())
+                val cards = mutableListOf<JSONObject>()
+                val accepted = runBlocking {
+                    runtime.run("https://example.test/v1", "synthetic-key", "test-model", question,
+                        selection = selection, onCard = { cards += it })
+                }
+                assertEquals(accepted.explanation, "ok", accepted.status)
+                val card = cards.single()
+                assertEquals(3000L, card.getJSONObject("totals").getLong("expense"))
+                assertEquals("2026-11-01", card.getString("from"))
+                assertEquals("2026-11-30", card.getString("through"))
+                assertEquals(salary.uid, card.getJSONObject("detail").getString("accountUid"))
+                assertEquals(3, transport.requests.size)
+            }
+        }
+        assertEquals(linkedMapOf(
+            "日期" to "invalid_filter/0", "category" to "invalid_filter/0", "account" to "invalid_filter/0",
+            "amountMin" to "invalid_filter/0", "amountMax" to "invalid_filter/0", "exclude" to "invalid_filter/0",
+            "额外基期" to "invalid_filter/0", "未知分类漏账户" to "invalid_filter/0",
+            "未知分类换关键词" to "invalid_filter/0", "未知分类保留范围" to "needs_clarification/1",
+            "完整筛选" to "needs_clarification/1",
+        ), outcomes)
+    }
+
+    /** 反馈代码必须保留到回放，具体纠错规则固定在 system，不发送原始错误。 */
+    @Test
+    fun invalidDateReturnsSpecificSafeFeedbackAcrossReplay() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 3000, "合成私密商户", "合成私密备注")))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_summary", """{"from":"2026-13-01","through":"2026-12-07","direction":"expense"}"""),
+            FakeTransport.toolCall("ledger_summary", """{"period":"this_month","direction":"expense"}""", "call_2"),
+            FakeTransport.text("本月花了30.00元"),
+        ))
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月花了多少", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        transport.requests.drop(1).forEach { request ->
+            val messages = request.getJSONArray("messages")
+            val failed = (0 until messages.length()).map(messages::getJSONObject)
+                .first { it.optString("role") == "tool" }.getString("content")
+            assertEquals(2, JSONObject(failed).getInt("feedbackCode"))
+            assertFalse(failed.contains("2026-13-01"))
+            assertFalse(failed.contains("合成私密"))
+            assertTrue(messages.getJSONObject(0).getString("content").contains("日期无效"))
+        }
+    }
+
     /** 明细用本地文字回答，模型只收到固定状态。 */
     @Test
     fun ledgerDetailsStayLocalAndToolReturnsOnlyStatus() = withStore { store ->
@@ -290,9 +553,10 @@ class AssistantRuntimeTest {
             .getString("content")
         val payload = JSONObject(toolContent)
         assertEquals("invalid_filter", payload.getString("status"))
-        assertTrue("message=$toolContent", payload.getString("message").contains("可用一级分类"))
-        assertTrue("message=$toolContent", payload.getString("message").contains("餐饮"))
-        // 提示只带内置分类名，账本记录不能随错误出站。
+        assertEquals(1, payload.getInt("feedbackCode"))
+        assertTrue("message=$toolContent", payload.getString("message").contains("分类不存在"))
+        assertFalse("固定分类反馈不能回传完整分类表", toolContent.contains("餐饮"))
+        // 提示只含错误类型，账本记录与分类候选不能随错误出站。
         assertFalse(toolContent.contains("合成外卖"))
     }
 

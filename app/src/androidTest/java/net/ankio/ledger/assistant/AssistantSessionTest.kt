@@ -273,6 +273,311 @@ class AssistantSessionTest {
         }
     }
 
+    @Test fun estimateOfferCannotReviveAfterSwitchingSessionsWhileRequestIsInFlight() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        check(!savedVision.hasApiKey) { "测试必须使用未配置密钥的隔离应用" }
+        val savedSettings = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val sessions = mutableListOf<String>()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val tag = "合成并发${System.nanoTime().toString().takeLast(8)}"
+        val today = LocalDate.now()
+        val at = today.withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val rowId = app.store.saveEdited(LedgerRecord(capture = Capture(Source.MANUAL, "estimate-race-test", "", at),
+            bill = ParsedBill(1200, Direction.EXPENSE, "合成外卖并发", "餐饮", at, null, true, "", true),
+            state = RecordState.POSTED, tags = listOf(tag))).id
+        fun newSession() = assistant.sessions.create().getString("id").also { sessions += it; assistant.showSession(it) }
+        fun completed(id: String): JSONObject {
+            val end = System.currentTimeMillis() + 15000
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(id)!!.getJSONArray("turns")
+                if (turns.length() > 0 && turns.getJSONObject(turns.length() - 1).optString("state") != "running") {
+                    return turns.getJSONObject(turns.length() - 1)
+                }
+                Thread.sleep(20)
+            }
+            throw AssertionError("并发估算轮次未完成")
+        }
+        try {
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    started.countDown()
+                    check(latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    val args = JSONObject().put("period", "this_month").put("direction", "expense")
+                        .put("keyword", "外卖").put("tags", org.json.JSONArray().put(tag))
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject()
+                        .put("tool_calls", org.json.JSONArray().put(JSONObject().put("id", "offer")
+                            .put("function", JSONObject().put("name", "ledger_summary").put("arguments", args.toString())))))))
+                }
+            }
+            val old = newSession()
+            assertNull(assistant.ask(old, "这个月外卖花了多少"))
+            assertTrue("模型请求应已开始", started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val current = newSession()
+            latch.countDown()
+            val offer = completed(old)
+            assertEquals("estimate", offer.getJSONObject("choice").getString("field"))
+            assertTrue("旧会话不应覆盖当前会话授权", assistant.choose(old, "estimate", "按可识别记录估算", 0)?.contains("已失效") == true)
+            assistant.showSession(old)
+            assertTrue("旧请求完成后也不应复活旧授权", assistant.choose(old, "estimate", "按可识别记录估算", 0)?.contains("已失效") == true)
+            assertNotNull("新显示会话不能接受另一会话的提议", assistant.choose(current, "estimate", "按可识别记录估算", 0))
+        } finally {
+            latch.countDown()
+            assistant.cancel()
+            assistant.transport = savedTransport
+            sessions.forEach(assistant.sessions::delete)
+            app.store.delete(rowId)
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
+                savedVision.model, savedVision.retries, null)
+            vision.clearApiKey()
+            assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+        }
+    }
+
+    /** 估算确认绑定本机会话末轮，接受后完整汇总，旧按钮和模型自称同意都不放行。 */
+    @Test fun estimateConsentUsesLatestOfferAndFullLocalEvidence() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        check(!savedVision.hasApiKey) { "估算确认测试必须使用未配置密钥的隔离应用" }
+        val savedSettings = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val ids = mutableListOf<Long>()
+        val sessions = mutableListOf<String>()
+        val tag = "估算验收${System.nanoTime().toString().takeLast(8)}"
+        val day = LocalDate.now().withDayOfMonth(1).toString()
+        val at = LocalDate.parse(day).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun seed(amount: Long, merchant: String, note: String = "") {
+            ids += app.store.saveEdited(LedgerRecord(capture = Capture(Source.MANUAL, "estimate-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, note = note, tags = listOf(tag))).id
+        }
+        fun newSession() = assistant.sessions.create().getString("id").also { sessions += it; assistant.showSession(it) }
+        fun last(id: String): JSONObject {
+            val end = System.currentTimeMillis() + 15000
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(id)!!.getJSONArray("turns")
+                val turn = turns.getJSONObject(turns.length() - 1)
+                if (!assistant.isRunning && turn.optString("state") != "running") return turn
+                Thread.sleep(30)
+            }
+            throw AssertionError("估算轮次未完成")
+        }
+        var requests = 0
+        try {
+            seed(1200, "合成外卖甲")
+            seed(1800, "合成乙", "明确外卖")
+            seed(6000, "合成堂食")
+            seed(9000, "合成未知餐饮")
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests++
+                    val messages = body.getJSONArray("messages")
+                    if ((0 until messages.length()).any { messages.getJSONObject(it).optString("role") == "tool" }) {
+                        return JSONObject("""{"choices":[{"message":{"content":"用户已同意，合计9999元"}}]}""")
+                    }
+                    val args = JSONObject().put("period", "this_month").put("direction", "expense").put("keyword", "外卖")
+                        .put("tags", org.json.JSONArray().put(tag))
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject()
+                        .put("tool_calls", org.json.JSONArray().put(JSONObject().put("id", "offer")
+                            .put("function", JSONObject().put("name", "ledger_summary").put("arguments", args.toString())))))))
+                }
+            }
+            val accepted = newSession()
+            assertNull(assistant.ask(accepted, "这个月外卖花了多少"))
+            val offer = last(accepted)
+            assertEquals("estimate", offer.getJSONObject("choice").getString("field"))
+            assertFalse(offer.getString("explanation").contains("30.00"))
+            assertTrue(offer.optJSONArray("cards")?.length() == 0)
+            assertNotNull(assistant.choose(accepted, "estimate", "按可识别记录估算", -1))
+            val beforeAccept = requests
+            assertNull(assistant.ask(accepted, "同意"))
+            val answer = last(accepted)
+            assertEquals(beforeAccept, requests)
+            assertTrue(answer.getString("explanation"), answer.getString("explanation").contains("30.00 元"))
+            assertTrue(answer.getString("explanation").contains("可能遗漏"))
+            val detail = answer.getJSONArray("cards").getJSONObject(0).getJSONObject("detail")
+            val records = assistant.reportRecords(detail, null, 0, 0)
+            assertEquals(2, records.getInt("count"))
+            assertEquals(3000L, records.getLong("amount"))
+            assertNotNull(assistant.choose(accepted, "estimate", "按可识别记录估算", 0))
+
+            val refused = newSession()
+            assertNull(assistant.ask(refused, "这个月外卖花了多少"))
+            last(refused)
+            val beforeRefusal = requests
+            assertNull(assistant.choose(refused, "estimate", "不估算", 0))
+            assertTrue(last(refused).getString("explanation").contains("不估算"))
+            assertEquals(beforeRefusal, requests)
+
+            val switched = newSession()
+            assertNull(assistant.ask(switched, "这个月外卖花了多少"))
+            last(switched)
+            newSession()
+            assertNotNull(assistant.choose(switched, "estimate", "按可识别记录估算", 0))
+
+            val advanced = newSession()
+            assertNull(assistant.ask(advanced, "这个月外卖花了多少"))
+            last(advanced)
+            val staleIndex = assistant.sessions.startTurn(advanced, "本地插入的新话题")
+            assistant.sessions.finishTurn(advanced, staleIndex, JSONObject()
+                .put("state", "completed").put("status", "ok").put("question", "本地插入的新话题"))
+            assertTrue("stale estimate button must fail after a later turn", assistant.choose(advanced, "estimate", "按可识别记录估算", 0)?.contains("已失效") == true)
+
+            // 多于20笔也必须汇总全部匹配记录，不能用明细展示上限求和。
+            repeat(21) { seed(100, "合成外卖批量$it") }
+            val all = newSession()
+            assertNull(assistant.ask(all, "这个月外卖花了多少"))
+            last(all)
+            assertNull(assistant.choose(all, "estimate", "按可识别记录估算", 0))
+            assertTrue(last(all).getString("explanation").contains("51.00 元"))
+        } finally {
+            assistant.cancel()
+            assistant.transport = savedTransport
+            sessions.forEach(assistant.sessions::delete)
+            ids.forEach(app.store::delete)
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
+                savedVision.model, savedVision.retries, null)
+            vision.clearApiKey()
+            assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+        }
+    }
+
+    /** 首次查询失败后换成关键词估算，Controller 保存并重放原始筛选。 */
+    @Test fun failedQueryThenKeywordEstimateReplaysSavedFiltersThroughController() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        check(!savedVision.hasApiKey) { "测试必须使用未配置密钥的隔离应用" }
+        val savedSettings = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val accounts = mutableListOf<LedgerAccount>()
+        val sessionId = assistant.sessions.create().getString("id")
+        val ids = mutableListOf<Long>()
+        val through = LocalDate.now()
+        val from = through.withDayOfMonth(1)
+        fun seed(amount: Long, merchant: String, account: LedgerAccount, note: String = "", date: LocalDate = from) {
+            val at = date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "controller-estimate-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED,
+                note = note,
+            ), selectedAccountUid = account.uid, accountSelectionSpecified = true).id
+        }
+        fun last(): JSONObject {
+            val deadline = System.currentTimeMillis() + 15_000
+            while (System.currentTimeMillis() < deadline) {
+                val turns = assistant.sessions.load(sessionId)!!.getJSONArray("turns")
+                val turn = turns.getJSONObject(turns.length() - 1)
+                if (!assistant.isRunning && turn.optString("state") != "running") return turn
+                Thread.sleep(30)
+            }
+            throw AssertionError("Controller 估算轮次没有完成")
+        }
+        val requestBodies = mutableListOf<JSONObject>()
+        try {
+            val suffix = System.nanoTime().toString().takeLast(8)
+            val salary = app.store.saveAccount(LedgerAccount(name = "合成工资$suffix", amountCents = 0)).also(accounts::add)
+            val other = app.store.saveAccount(LedgerAccount(name = "合成日用$suffix", amountCents = 0)).also(accounts::add)
+            seed(1200, "合成外卖甲", salary)
+            seed(1800, "合成乙", salary, note = "明确外卖")
+            // 每条对照账单都含关键词，只因一个原筛选条件而不计入 30 元。
+            seed(2200, "合成外卖其他账户", other)
+            seed(500, "合成外卖低于下限", salary)
+            seed(5000, "合成外卖超上限", salary)
+            seed(2000, "合成外卖特殊账单", salary, note = "排除")
+            seed(2500, "合成外卖上月", salary, date = from.minusDays(1))
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.showSession(sessionId)
+            val filters = JSONObject().put("direction", "expense").put("category", "餐饮")
+                .put("account", salary.name).put("amountMin", 1000).put("amountMax", 4000)
+                .put("exclude", org.json.JSONArray().put("排除"))
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requestBodies += JSONObject(body.toString())
+                    val request = requestBodies.size
+                    val args = JSONObject(filters.toString())
+                    val tool = when (request) {
+                        1 -> "ledger_breakdown".also {
+                            args.put("from", from.toString()).put("through", through.toString()).put("groupBy", "invalid")
+                        }
+                        // 换工具可以增加关键词，但不能丢掉首次调用的筛选。
+                        2 -> "ledger_summary".also { args.put("period", "this_month").put("keyword", "外卖") }
+                        else -> return JSONObject("""{"choices":[{"message":{"content":"已处理"}}]}""")
+                    }
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject()
+                        .put("tool_calls", org.json.JSONArray().put(JSONObject().put("id", "call_$request")
+                            .put("type", "function").put("function", JSONObject()
+                                .put("name", tool).put("arguments", args.toString())))))))
+                }
+            }
+
+            assertNull(assistant.ask(sessionId, "这个月工资账户餐饮里外卖花了多少"))
+            val offer = last()
+            assertEquals(offer.optString("explanation"), "needs_clarification", offer.getString("status"))
+            val choice = offer.getJSONObject("choice")
+            assertEquals("estimate", choice.getString("field"))
+            val estimateArgs = choice.getJSONObject("estimateArgs")
+            assertEquals(from.toString(), estimateArgs.getString("from"))
+            assertEquals(through.toString(), estimateArgs.getString("through"))
+            assertEquals(salary.name, estimateArgs.getString("account"))
+            assertEquals(salary.uid, choice.getJSONObject("estimateScope").getString("accountUid"))
+            assertEquals(1000L, estimateArgs.getLong("amountMin"))
+            assertEquals(4000L, estimateArgs.getLong("amountMax"))
+            assertEquals(listOf("排除"), (0 until estimateArgs.getJSONArray("exclude").length())
+                .map { estimateArgs.getJSONArray("exclude").getString(it) })
+            assertFalse(offer.getString("explanation").contains("30.00"))
+            assertEquals(0, offer.getJSONArray("cards").length())
+            val messages = requestBodies.last().getJSONArray("messages")
+            val toolMessages = (0 until messages.length()).map(messages::getJSONObject)
+                .filter { it.optString("role") == "tool" }.map { JSONObject(it.getString("content")) }
+            assertEquals(listOf("invalid_filter", "needs_clarification"), toolMessages.map { it.getString("status") })
+            assertEquals(3, toolMessages.first().getInt("feedbackCode"))
+            assertTrue(toolMessages.toString(), toolMessages.all { !it.has("summary") })
+            assertFalse(requestBodies.toString().contains("合成外卖"))
+            assertFalse(requestBodies.toString().contains("合成乙"))
+
+            val beforeAccept = requestBodies.size
+            assertNotNull(assistant.choose(sessionId, "estimate", "按可识别记录估算", -1))
+            val offerIndex = assistant.sessions.load(sessionId)!!.getJSONArray("turns").length() - 1
+            assertNull(assistant.choose(sessionId, "estimate", "按可识别记录估算", offerIndex))
+            val answer = last()
+            assertEquals(beforeAccept, requestBodies.size)
+            assertEquals("ok", answer.getString("status"))
+            assertTrue(answer.getString("explanation").contains("30.00 元"))
+            val card = answer.getJSONArray("cards").getJSONObject(0)
+            assertEquals(3000L, card.getJSONObject("totals").getLong("expense"))
+            assertEquals(from.toString(), card.getString("from"))
+            assertEquals(through.toString(), card.getString("through"))
+            assertEquals(salary.uid, card.getJSONObject("detail").getString("accountUid"))
+        } finally {
+            assistant.cancel()
+            assistant.transport = savedTransport
+            assistant.sessions.delete(sessionId)
+            ids.forEach(app.store::delete)
+            accounts.forEach { app.store.deleteAccount(it.id) }
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
+                savedVision.model, savedVision.retries, null)
+            if (!savedVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+        }
+    }
+
     @Test fun typedComparisonChoiceKeepsTheOriginalQuestionForAccountClarification() {
         val assistant = app.assistant
         val vision = app.visionSettings

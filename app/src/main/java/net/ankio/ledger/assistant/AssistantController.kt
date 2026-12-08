@@ -24,9 +24,13 @@ class AssistantController(private val app: LedgerApp) {
     private var displayedSession: String? = null
     private var habitOffer: HabitOffer? = null
     private var habitRequest = 0L
+    private var estimateOffer: Pair<String, Int>? = null
 
     @Synchronized fun showSession(id: String) {
-        if (displayedSession != id) clearHabitOffer()
+        if (displayedSession != id) {
+            clearHabitOffer()
+            estimateOffer = null
+        }
         displayedSession = id
     }
 
@@ -92,7 +96,9 @@ class AssistantController(private val app: LedgerApp) {
         if (apiKey == null) return "API Key 无法读取，请重新填写"
         // 自由输入的同意也只绑定最后一轮提议；换话题、拒绝或另起会话后不再沿用。
         val currentSelection = selection ?: replySelection(session, text)
-        val queryQuestion = if (selection == null && currentSelection?.has("comparison") == true) {
+        estimateOffer = null
+        val queryQuestion = if (selection == null &&
+            (currentSelection?.has("comparison") == true || currentSelection?.has("estimate") == true)) {
             lastTurn(session)?.let(::clarificationQuestion).orEmpty()
         } else text
         val index = sessions.startTurn(sessionId, text)
@@ -167,6 +173,7 @@ class AssistantController(private val app: LedgerApp) {
                     .put("error", result.error)
                     .put("errorDetail", result.detail)
                     .put("createdAt", System.currentTimeMillis()))
+                if (choice?.optString("field") == "estimate" && displayedSession == sessionId) estimateOffer = sessionId to index
                 if (request == habitRequest && proposedMerchant != null && displayedSession == sessionId && memory.profile().active) {
                     habitOffer = HabitOffer(sessionId, index, proposedMerchant)
                 }
@@ -187,7 +194,13 @@ class AssistantController(private val app: LedgerApp) {
         val session = sessions.load(sessionId) ?: return "会话不存在"
         val latestIndex = (session.optJSONArray("turns")?.length() ?: 0) - 1
         // 授权按钮必须指向它展示时的轮次；旧页面晚到的点击不能接受另一条新提议。
-        if (turnIndex != latestIndex && (turnIndex >= 0 || field in setOf("advice", "comparison", "habit"))) return "这个选择已失效，请重新提问"
+        if (turnIndex != latestIndex && (turnIndex >= 0 || field in setOf("advice", "comparison", "habit", "estimate"))) return "这个选择已失效，请重新提问"
+        if (field == "estimate" && (displayedSession != sessionId || isRunning || estimateOffer != (sessionId to turnIndex) ||
+                turnIndex != latestIndex ||
+                lastTurn(session)?.optString("status") != "needs_clarification" ||
+                lastTurn(session)?.optJSONObject("choice")?.optString("field") != "estimate")) {
+            return "这个选择已失效，请重新提问"
+        }
         val last = lastTurn(session) ?: return "没有可澄清的问题"
         if (field == "habit") {
             val offer = habitOffer
@@ -233,6 +246,10 @@ class AssistantController(private val app: LedgerApp) {
             choice.optString("comparison").takeIf(String::isNotBlank)?.let { put("comparison", it) }
         }
         "comparison" -> JSONObject().put("comparison", value)
+        "estimate" -> if (value in AssistantQueryService.ESTIMATE_CHOICES && choice.optJSONObject("estimateArgs") != null) {
+            JSONObject().put("estimate", value).put("estimateTool", choice.optString("estimateTool"))
+                .put("estimateArgs", JSONObject(choice.getJSONObject("estimateArgs").toString()))
+        } else null
         "advice" -> choice.optJSONObject("evidence")?.let {
             JSONObject().put("advice", value).put("adviceEvidence", JSONObject(it.toString()))
         }
@@ -244,6 +261,16 @@ class AssistantController(private val app: LedgerApp) {
         val choice = last.optJSONObject("choice") ?: return null
         val reply = text.trim().trimEnd('。', '！', '!', '？', '?')
         return when (choice.optString("field")) {
+            "estimate" -> {
+                val index = (session.optJSONArray("turns")?.length() ?: 0) - 1
+                if (estimateOffer != (session.optString("id") to index)) return null
+                val value = when (reply) {
+                    "按可识别记录估算", "同意", "可以", "好的", "好", "同意估算", "按可识别记录估算吧" -> AssistantQueryService.ESTIMATE_CHOICES.first()
+                    "不估算", "不要", "不用", "不用了", "拒绝", "不需要" -> AssistantQueryService.ESTIMATE_CHOICES.last()
+                    else -> return null
+                }
+                choiceSelection(choice, value)
+            }
             "advice" -> {
                 val value = when (reply) {
                     "想听建议", "想听", "好的", "好", "可以", "同意", "要", "要建议" -> "想听建议"

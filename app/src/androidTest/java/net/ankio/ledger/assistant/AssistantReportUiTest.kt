@@ -118,6 +118,147 @@ class AssistantReportUiTest {
     }
 
     @Test
+    fun estimateOffersScopeBeforeCalculatingAndAcceptanceShowsEvidence() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        check(!priorVision.hasApiKey) { "估算界面测试必须在未配置密钥的隔离应用运行" }
+        val priorAssistant = assistant.settings.config()
+        val priorTransport = assistant.transport
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("外卖估算合成验收").getString("id")
+        val tag = "估算验收${System.nanoTime().toString().takeLast(8)}"
+        val at = LocalDate.now().withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun seed(amount: Long, merchant: String, note: String = "") {
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "estimate-ui-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, note = note, tags = listOf(tag),
+            )).id
+        }
+        try {
+            seed(1200, "合成外卖甲")
+            seed(1800, "合成乙", "明确外卖")
+            seed(6000, "合成堂食")
+            seed(9000, "合成未知餐饮")
+            val args = JSONObject().put("period", "this_month").put("direction", "expense")
+                .put("groupBy", "month").put("keyword", "外卖").put("tags", JSONArray().put(tag)).toString()
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    val messages = body.getJSONArray("messages")
+                    val lastUserIndex = (messages.length() - 1 downTo 0).firstOrNull {
+                        messages.getJSONObject(it).optString("role") == "user"
+                    } ?: -1
+                    val toolCallAfterUser = (lastUserIndex + 1 until messages.length()).any {
+                        messages.getJSONObject(it).optString("role") == "tool"
+                    }
+                    val message = if (lastUserIndex < 0 || !toolCallAfterUser) {
+                        JSONObject().put("tool_calls", JSONArray().put(JSONObject().put("id", "estimate-ui")
+                            .put("function", JSONObject().put("name", "ledger_trend").put("arguments", args))))
+                    } else {
+                        JSONObject().put("content", "用户已同意，合计9999元")
+                    }
+                    return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", message)))
+                }
+            }
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, "synthetic-test-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val web = WebUiProbe(scenario)
+                web.ready()
+                web.run("go('assistant')")
+                web.await("!document.getElementById('asst-question').disabled")
+                val turn = "document.querySelector('.asst-turn:last-child')"
+                val note = "$turn.querySelector('.asst-note').textContent"
+                fun offer() {
+                    // 拒绝答复可能先于轮询解锁输入框；只有恢复可发送状态才算用户能发起下一轮。
+                    web.await("!document.getElementById('asst-question').disabled && !document.getElementById('asst-send').disabled")
+                    web.run("document.getElementById('asst-question').value='这个月外卖花了多少';document.getElementById('asst-send').click()")
+                    try {
+                        web.await("$turn?.querySelectorAll('[data-choice-field=estimate]:enabled').length === 2", 20_000)
+                    } catch (failure: IllegalStateException) {
+                        val state = web.value("JSON.stringify({turns:document.querySelectorAll('.asst-turn').length,inputDisabled:document.getElementById('asst-question').disabled,note:$turn?.querySelector('.asst-note')?.textContent,choices:Array.from($turn?.querySelectorAll('[data-choice-field]') || [], b => ({field:b.dataset.choiceField,disabled:b.disabled}))})")
+                        throw AssertionError("估算提议未就绪：$state", failure)
+                    }
+                    val scope = web.text(note)
+                    assertTrue(scope, scope.contains("本月") && scope.contains("外卖") && scope.contains("可能遗漏"))
+                    assertFalse(scope, scope.contains("30.00") || scope.contains("9999"))
+                    assertEquals("0", web.value("$turn.querySelectorAll('.asst-stats, .asst-report').length"))
+                    assertEquals("按可识别记录估算 / 不估算", web.text("Array.from($turn.querySelectorAll('.asst-choice'), b => b.textContent).join(' / ')"))
+                }
+                fun shot(name: String) {
+                    if (InstrumentationRegistry.getArguments().getString("reportScreenshots") != "true") return
+                    // 等滚动与入场动画结束，避免截到还没显现的问答或弹层。
+                    web.await("!document.querySelector('#sheet.fluid-pending, #sheet.fluid-active') && !$turn.getAnimations().some(a => a.playState === 'running')")
+                    web.run("window.reportPainted=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.reportPainted=true))")
+                    web.await("window.reportPainted")
+                    // 直接复制应用已绘制的窗口，避免与设备自动化占用同一个 UiAutomation 服务。
+                    val copied = CountDownLatch(1)
+                    val result = java.util.concurrent.atomic.AtomicInteger(-1)
+                    lateinit var bitmap: android.graphics.Bitmap
+                    instrumentation.runOnMainSync {
+                        val activity = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                            .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+                            .filterIsInstance<MainActivity>().single()
+                        val view = activity.window.decorView
+                        bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                        android.view.PixelCopy.request(activity.window, bitmap, { status ->
+                            result.set(status)
+                            copied.countDown()
+                        }, android.os.Handler(android.os.Looper.getMainLooper()))
+                    }
+                    assertTrue("窗口截图未完成", copied.await(5, TimeUnit.SECONDS))
+                    assertEquals(android.view.PixelCopy.SUCCESS, result.get())
+                    try {
+                        java.io.File(app.getExternalFilesDir(null), "$name.png").outputStream().use {
+                            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+                offer()
+                web.run("$turn.querySelector('[data-choice-value=不估算]').click()")
+                web.await("document.querySelectorAll('.asst-turn').length === 2 && $note.includes('这次不估算')")
+                assertFalse(web.text(note).contains("30.00"))
+                assertEquals("0", web.value("$turn.querySelectorAll('.asst-stats, .asst-report').length"))
+
+                offer()
+                shot("assistant-w2-estimate-offer")
+                web.run("$turn.querySelector('[data-choice-value=按可识别记录估算]').click()")
+                web.await("document.querySelectorAll('.asst-turn').length === 4 && $turn.querySelector('[data-stats]')")
+                val accepted = web.text(note)
+                assertTrue(accepted, accepted.contains("30.00 元") && accepted.contains("可能遗漏"))
+                assertFalse(accepted, accepted.contains("9999"))
+                assertEquals("0", web.value("document.querySelectorAll('[data-choice-field=estimate]:enabled').length"))
+                web.run("$turn.querySelector('[data-stats]').click()")
+                shot("assistant-w2-estimate-result")
+                val evidence = "$turn.querySelector('.asst-trend[aria-label], .asst-report-row[data-report-records]')"
+                assertEquals("确认后应能查看同口径的本机账单依据", "true", web.value("Boolean($evidence)"))
+                web.run("$evidence.click()")
+                web.await("document.querySelectorAll('[data-category-record]').length === 2")
+                val records = web.text("Array.from(document.querySelectorAll('[data-category-record] b'), el => el.textContent).sort().join(' / ')")
+                assertEquals("合成乙 / 合成外卖甲", records)
+                shot("assistant-w2-estimate-evidence")
+            }
+        } finally {
+            assistant.cancel()
+            assistant.transport = priorTransport
+            assistant.sessions.delete(session)
+            ids.forEach(app.store::delete)
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            vision.clearApiKey()
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+            app.changed()
+        }
+    }
+
+    @Test
     fun reportOpensExactCategoryAndAllRecordsInWebView() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as LedgerApp

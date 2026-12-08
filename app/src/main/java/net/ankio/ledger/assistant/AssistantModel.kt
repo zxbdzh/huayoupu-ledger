@@ -23,7 +23,11 @@ class AssistantModel(
     private val requiredMetric: String = "amount",
     private val answerStyle: () -> String = { "" },
     private val onUnsupportedTool: () -> Unit = {},
+    /** 仅接收运行层生成的固定上下文，不拼入账单字段或原始错误。 */
+    private val localContext: () -> String = { "" },
+    private val completionFeedback: () -> String? = { null },
 ) : Model {
+    private var completionRetried = false
     override val name: String get() = model
     private val allowedTools = declarations.mapTo(mutableSetOf()) { it.name }
 
@@ -33,6 +37,7 @@ class AssistantModel(
 
     override fun generateContent(request: LlmRequest, stream: Boolean): Flow<LlmResponse> = flow {
         val url = baseUrl.trimEnd('/') + "/chat/completions"
+        var goalFeedback: String? = null
         fun requestBody(useStream: Boolean): JSONObject {
             val outbound = AssistantOutbound.request(model, request, declarations, useStream, requiredMetric)
             val system = outbound.getJSONArray("messages").optJSONObject(0)?.takeIf { it.optString("role") == "system" }
@@ -43,9 +48,11 @@ class AssistantModel(
                 else -> ""
             }
             if (style.isNotEmpty()) system?.put("content", system.getString("content") + style)
+            val context = localContext() + goalFeedback.orEmpty()
+            if (context.isNotBlank()) system?.put("content", system.getString("content") + "\n" + context)
             return redaction.protect(outbound).also(AssistantOutbound::validate)
         }
-        val response = if (!stream) {
+        suspend fun generateResponse(): LlmResponse = if (!stream) {
             AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
         } else {
             val text = StringBuilder()
@@ -70,6 +77,16 @@ class AssistantModel(
                 AssistantOutbound.serviceError()
             }
         }
+        var response = generateResponse()
+        // 只在模型准备结束且缺证据时补一次反馈；工具仍由下一次模型响应选择，总查询预算不变。
+        if (!completionRetried && response.errorMessage == null &&
+            response.content?.parts?.any { it.functionCall != null } != true) {
+            completionFeedback()?.let { feedback ->
+                completionRetried = true
+                goalFeedback = "\n$feedback"
+                response = generateResponse()
+            }
+        }
         emit(response)
     }
 }
@@ -85,6 +102,7 @@ class LedgerTool(
     private val onCard: (JSONObject) -> Unit,
     /** 条件有多个匹配时回传候选，由页面渲染澄清卡。 */
     private val onChoice: (JSONObject) -> Unit = {},
+    private val allowResult: (JSONObject, JSONObject) -> Boolean,
     private val onResult: (String, JSONObject, Boolean) -> Unit,
     private val requiredMetric: String,
 ) : FunctionTool(name = declaration.name, description = declaration.description ?: "") {
@@ -92,15 +110,15 @@ class LedgerTool(
     override fun declaration(): FunctionDeclaration = declaration
 
     override suspend fun execute(ctx: ToolContext, args: Map<String, Any?>): Any {
-        val result = service.execute(declaration.name, JSONObject(args), previous, selection)
+        val localArgs = JSONObject(args)
+        val result = service.execute(declaration.name, localArgs, previous, selection)
+        // 越界的重试不能生成本地卡片，也不能把更宽范围的统计交给模型。
+        if (!allowResult(localArgs, result)) return AssistantOutbound.toolPayload(declaration.name, "invalid_filter", null)
         // 只有统计、排行和对比出卡片；明细和内容类问题用文字回答，避免问「吃了什么」也弹统计卡。
         if (declaration.name != "ledger_list") result.optJSONObject("card")?.let(onCard)
         // 歧义候选由本机结果回传，由页面渲染澄清卡。
         if (result.optString("status") == "needs_clarification") {
-            onChoice(JSONObject()
-                .put("field", result.optString("field"))
-                .put("term", result.optString("term"))
-                .put("candidates", result.optJSONArray("candidates") ?: org.json.JSONArray()))
+            onChoice(JSONObject(result.toString()).apply { remove("card"); remove("query") })
         }
         val card = result.optJSONObject("card")
         // 方向只取本机最终生效的筛选条件，再交给出站白名单投影。
@@ -109,6 +127,7 @@ class LedgerTool(
         } else card
         val payload = AssistantOutbound.toolPayload(
             declaration.name, result.getString("status"), projectedCard, result.optString("message"), requiredMetric,
+            (result.opt("feedbackCode") as? Number)?.toInt(), result.optBoolean("needsConfirmation"),
         )
         // 本机查到结果不代表模型看到了统计值，正文来源要以实际放行的摘要为准。
         onResult(declaration.name, result, "summary" in payload)
@@ -201,15 +220,19 @@ object AssistantTools {
         onCard: (JSONObject) -> Unit,
         selection: JSONObject? = null,
         onChoice: (JSONObject) -> Unit = {},
+        allowResult: (JSONObject, JSONObject) -> Boolean,
         onResult: (String, JSONObject, Boolean) -> Unit,
         requiredMetric: String,
-    ) = declarations().map { LedgerTool(it, service, previous, selection, onCard, onChoice, onResult, requiredMetric) }
+    ) = declarations().map { LedgerTool(it, service, previous, selection, onCard, onChoice, allowResult, onResult, requiredMetric) }
 }
 
 /** 模型根据允许发送的统计摘要写正文，明细和查询依据由本机生成。 */
 object AssistantPrompt {
     const val INSTRUCTION = """
         你是花有谱记账应用的查账助手，只能调用只读工具，不能新增、修改或删除账单。
+        先理解本轮目标和范围，自主选择一个或多个必要工具；工具描述是能力，不是固定问句路由。工具反馈不足时可换参数或工具，但不能扩大用户范围。
+        feedbackCode 为本机固定反馈：1 分类不存在，保留原词改用 keyword 时先等手机确认估算；2 日期无效，核对日期格式、先后及周期；3 分组、条数或排序无效，按声明修正；4 金额条件无效；5 商户未匹配；6 账户未匹配；7 其他条件无效。不得从遮盖的错误文字猜测私密字段。
+        keyword 的金额统计仅覆盖字面可识别的记录，手机会先询问用户是否估算；needs_clarification 表示必须等待用户，不能自称用户同意、改查全部父分类或靠其他工具绕过确认。ledger_list 是限量明细，不可把样本合计当总额。
         金额、笔数、结余用 ledger_summary，分类或商户排行用 ledger_breakdown，时期对比用 ledger_compare，走势用 ledger_trend。
         「这个月花多了吗」「本月支出分析」使用 ledger_compare，period=this_month、baseline=recent_three_months；明确要求和上月或指定日期比较时不要传 baseline。
         吃了什么、买了什么、最近几笔或逐笔明细用 ledger_list，明细由手机作答。问某个二级分类的金额时保留该分类（如「咖啡」传 餐饮/咖啡、「外卖」传 外卖），不能把父分类总额当成子分类金额。
@@ -223,7 +246,7 @@ object AssistantPrompt {
         一次可调用多个必要工具。查询成功后根据 summary 的真实数字直接用简短中文回答，不重复查同一结果。金额单位为分，回答换算为元；metric=count 时用笔数，ratio=0.25 表示 25%。compare 未指定方向时为支出；report 的 base 是前三个月同期月均，缺少 base 时历史不足，不能判断增减。
         有统计摘要就直接写完整回答，使用摘要中本机算好的差额和趋势，不自行补算或推测消费动机。只陈述统计事实，不向用户给出个人化消费建议，建议同意由手机单独处理。
         分组行没有名称，不要猜测商户或分类；名称以手机查询卡为准。没有统计值、逐笔明细、未匹配或需要澄清时，不编造答案，交给手机处理。
-        工具返回 status=invalid_filter 时，按 message 里的提示换条件重试一次；仍然失败就直说查不到，不要重复同样的参数。用户说的词不是分类时（如「外卖」「奶茶」），改用 keyword 搜索商户和备注。
+        工具返回 status=invalid_filter 时，按 feedbackCode 和工具参数声明修正一次，可换用合适工具；仍失败就说明无法核实。不能为查到数字而删掉用户范围，也不能把父分类金额顶替原问题。
         需要图表辅助说明时，在最终中文答案的最后一行写 [[cards:trend]] 这种展示标记。只选本轮返回的 summary.kind（summary、breakdown、compare、report、trend），可用逗号选最多两种。简单金额或笔数通常只用文字，写 [[cards:none]] 或省略标记。卡片由手机渲染，不输出图表代码或自编数据。
         无需查账时用简短中文回答，不输出工具调用格式的文本。
     """

@@ -68,6 +68,9 @@ class AssistantQueryService(
         }
     }
 
+    /** 工具与提示共用本机时钟，避免模型用自己的日期缩窄查询。 */
+    internal fun currentDate(): LocalDate = today()
+
     /** 「某月起至今」用同一本机时钟解析；只有省略年份时才回推。 */
     internal fun monthToDate(year: Int?, month: Int): Pair<LocalDate, LocalDate>? {
         if (month !in 1..12 || (year != null && year !in 1800..2100)) return null
@@ -90,6 +93,8 @@ class AssistantQueryService(
             // 退款账单按原付款日期筛选，普通统计累加实付，不能充当按退款日期统计的退款总额。
             tool in STATISTICAL_TOOLS && effective("refund") == "any" ->
                 status("unsupported").put("message", "暂不支持汇总退款金额，可查询退款账单明细。")
+            tool in STATISTICAL_TOOLS && !effective("keyword").isNullOrBlank() &&
+                selection?.optString("estimate") != ESTIMATE_CHOICES.first() -> estimateOffer(tool, arguments, previous, selection)
             tool == "ledger_summary" -> summary(arguments, previous, selection)
             tool == "ledger_breakdown" -> breakdown(arguments, previous, selection)
             tool == "ledger_compare" -> compare(arguments, previous, selection)
@@ -109,6 +114,35 @@ class AssistantQueryService(
         status("invalid_filter").put("message", error.message ?: "查询条件无效")
     } catch (error: Exception) {
         status("unavailable").put("message", "本地查询暂时不可用")
+    }
+
+    /** 先只确认有无可靠字面匹配；金额与证据在用户接受后才计算。 */
+    private fun estimateOffer(tool: String, args: JSONObject, previous: JSONObject?, selection: JSONObject?): JSONObject {
+        val f = filters(args, previous, selection)
+        if (records(f, "latest", 1).length() == 0) {
+            return noMatch(f).put("message", "没有找到明确匹配的记录，无法据此估算；不能用更宽范围的总额代替。")
+        }
+        val scope = detailArgs(f)
+        val carry = scope.getJSONObject("carry")
+        // 确认时重放同一工具及其专属口径；通用筛选使用本机解析后的结果，避免模型原参数覆盖。
+        val request = JSONObject(args.toString()).apply {
+            listOf("period", "days", "months", "reset", "accountUid").forEach(::remove)
+            for (key in carry.keys()) put(key, carry.get(key))
+            if (carry.optString("state").isBlank()) remove("state")
+        }
+        val currentMonth = f.from == today().withDayOfMonth(1) && f.through == today()
+        return status("needs_clarification").put("needsConfirmation", true)
+            .put("field", "estimate").put("candidates", JSONArray(ESTIMATE_CHOICES))
+            .put("estimateTool", tool).put("estimateArgs", request)
+            .put("estimateScope", scope)
+            .put("estimateBaseScope", if (tool == "ledger_compare") {
+                val parsed = filters(args, previous, selection)
+                val current = parsed.copy(direction = parsed.direction.ifEmpty { "EXPENSE" })
+                val baseArgs = JSONObject(args.toString())
+                val base = basePeriod(baseArgs, current)
+                detailArgs(current.copy(from = base.first, through = base.second))
+            } else JSONObject.NULL)
+            .put("message", "${if (currentMonth) "本月" else "${f.from.monthValue}月至${f.through.monthValue}月"}可按明确包含「${f.keyword}」字样的记录估算；未明确标记的账单可能遗漏，不代表全部。要按可识别记录估算吗？")
     }
 
     private fun budget(args: JSONObject, previous: JSONObject?): JSONObject {
@@ -422,7 +456,37 @@ class AssistantQueryService(
 
     // ---- 条件解析 ----
 
-    private fun filters(args: JSONObject, previous: JSONObject?, selection: JSONObject?): Filters {
+    /** 失败结果没有卡片，复用本机筛选解析重建范围；只有原问明确的条件可以替换无效值。 */
+    internal fun recoveryScope(
+        args: JSONObject,
+        previous: JSONObject?,
+        selection: JSONObject?,
+        originalRange: Pair<LocalDate, LocalDate>?,
+        originalCategory: String?,
+        question: String,
+    ): JSONObject? = try {
+        detailArgs(filters(args, previous, selection, originalRange, originalCategory, question))
+    } catch (error: IllegalArgumentException) {
+        // 只移除这次未命中的显式分类；不得把「工资账户」等原问片段重新猜成分类。
+        val category = args.optString("category").trim()
+        if (category.isEmpty() || !error.message.orEmpty().startsWith("没有找到分类「$category」")) null
+        else runCatching {
+            JSONObject(args.toString()).also { it.remove("category") }
+                .let { detailArgs(filters(it, previous, selection, originalRange)) }
+                .put("unresolvedCategory", category)
+        }.getOrNull()
+    } catch (_: AssistantChoiceException) {
+        null
+    }
+
+    private fun filters(
+        args: JSONObject,
+        previous: JSONObject?,
+        selection: JSONObject?,
+        originalRange: Pair<LocalDate, LocalDate>? = null,
+        originalCategory: String? = null,
+        question: String = "",
+    ): Filters {
         // 追问沿用上一轮条件；只有模型明确说换话题（reset）才清空。
         // 早期实现用「日期不同=新话题」判断，导致「那上个月呢」丢掉餐饮等条件。
         val reset = args.optBoolean("reset", false)
@@ -438,14 +502,26 @@ class AssistantQueryService(
             if (key in ARG_KEYS) merged.put(key, args.get(key))
         }
         selection?.optJSONObject("filters")?.let { picked -> pickInto(merged, picked) }
-        val range = resolvePeriod(merged)
+        val range = try {
+            resolvePeriod(merged)
+        } catch (error: IllegalArgumentException) {
+            originalRange ?: throw error
+        }
         val direction = when (merged.optString("direction").lowercase()) {
             "", "both" -> ""
             "expense" -> "EXPENSE"
             "income" -> "INCOME"
             else -> throw IllegalArgumentException("收支方向只能是收入或支出")
         }
-        val category = merged.optString("category").trim().takeIf { it.isNotEmpty() }?.let { resolveCategory(it, direction) }
+        val category = merged.optString("category").trim().ifEmpty { originalCategory.orEmpty() }.takeIf { it.isNotEmpty() }?.let { term ->
+            try {
+                resolveCategory(term, direction)
+            } catch (error: IllegalArgumentException) {
+                // 用户没说过的错误分类可以纠正；用户原词不能被擅自替换成父分类。
+                val named = originalCategory?.takeUnless { term in question } ?: throw error
+                resolveCategory(named, direction)
+            }
+        }
         val reviewOnly = merged.optString("state") == "review"
         val merchant = merged.optString("merchant").trim().takeIf { it.isNotEmpty() }?.let { resolveMerchant(it, reviewOnly) }
         val keyword = merged.optString("keyword").trim().takeIf { it.isNotEmpty() }
@@ -487,7 +563,7 @@ class AssistantQueryService(
         for (key in picked.keys()) target.put(key, picked.get(key))
     }
 
-    private fun resolvePeriod(args: JSONObject): Pair<LocalDate, LocalDate> {
+    internal fun resolvePeriod(args: JSONObject): Pair<LocalDate, LocalDate> {
         val from = args.optString("from").trim()
         val through = args.optString("through").trim()
         if (from.isNotEmpty() || through.isNotEmpty()) {
@@ -903,8 +979,9 @@ class AssistantQueryService(
         else -> throw IllegalArgumentException("金额需为整数分")
     }.also { if (it < 0) throw IllegalArgumentException("金额不能为负") }
 
-    private companion object {
-        val CATEGORY_GROUP = "substr(r.category,1,instr(r.category||'/','/')-1)"
+    companion object {
+        val ESTIMATE_CHOICES = listOf("按可识别记录估算", "不估算")
+        private val CATEGORY_GROUP = "substr(r.category,1,instr(r.category||'/','/')-1)"
         val DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
         val MONTH_DAY = Regex("\\d{2}-\\d{2}")
         // 趋势图最多 60 个桶（约 5 年按月或 14 个月按周），再长就不适合在一屏里看。

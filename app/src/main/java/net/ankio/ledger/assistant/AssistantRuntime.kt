@@ -71,6 +71,19 @@ class AssistantRuntime(
         if (selection?.optString("advice") in ADVICE_CHOICES) selection?.optJSONObject("adviceEvidence")?.let { evidence ->
             return AssistantResult("ok", adviceAnswer(evidence, selection.optString("advice") == "想听建议"))
         }
+        if (selection?.optString("estimate") in AssistantQueryService.ESTIMATE_CHOICES) {
+            if (selection?.optString("estimate") == AssistantQueryService.ESTIMATE_CHOICES.last()) {
+                return AssistantResult("ok", "好的，这次不估算，也不会用更宽范围的金额代替。")
+            }
+            val args = selection?.optJSONObject("estimateArgs") ?: return AssistantResult("needs_clarification", "这个估算选择已失效，请重新提问。")
+            val tool = selection.optString("estimateTool")
+            val result = queryService.execute(tool, args, selection = selection)
+            if (result.optString("status") != "ok") return AssistantResult(result.optString("status"), result.optString("message"))
+            val card = result.getJSONObject("card")
+            onCard(card)
+            onCarry(JSONObject(card.getJSONObject("detail").getJSONObject("carry").toString()))
+            return AssistantResult("ok", "按可识别记录估算：${statisticsAnswer(card, metricDecision(question).metric)}可能遗漏未明确标记的记录，不代表全部。")
+        }
         // 省略式原因追问只改月份；本机沿用实际查过的范围，避免模型漏查或带回旧筛选。
         if (MONTH_CHANGE_REASON.matches(intent)) return compareLastQueryThisMonth(question, previous, selection, onCard, onCarry, onChoice)
         val comparison = selection?.optString("comparison")?.takeIf { it in COMPARISON_CHOICES }
@@ -85,7 +98,7 @@ class AssistantRuntime(
         return try {
             val toolsUsed = AtomicInteger(0)
             val cards = linkedMapOf<String, JSONObject>()
-            val failures = mutableListOf<Triple<String, String, String>>()
+            val failures = mutableListOf<QueryFailure>()
             var localAnswer = ""
             var detailAnswer: String? = null
             var modelCanAnswer = false
@@ -93,6 +106,8 @@ class AssistantRuntime(
             var answerCarry: JSONObject? = null
             var answeredBudget = false
             var unsupportedTool = false
+            var pendingChoice: JSONObject? = null
+            var needsUserChoice = false
             // 内容类问题仍由本机回答；即使模型误用了统计工具，也不把统计当成商品或菜品明细。
             val suppressCards = isContentQuestion(question)
             val asksByMonth = MONTHLY_REQUEST.containsMatchIn(intent)
@@ -153,6 +168,9 @@ class AssistantRuntime(
             }
             // 只有真正的省略追问才需要旧问句的语境；完整问题加语气词不必回放历史。
             val needsContext = followUp && !newTopic
+            // 只用能确定的原问范围修复坏日期；不能把没有依据的重试区间当成原问区间。
+            val originalRange = monthlyRange ?: naturalRecoveryRange(intent)
+            val originalCategory = topicNames.singleOrNull { it in intent }
             val tools = AssistantTools.all(
                 queryService, queryPrevious,
                 onCard = { card -> if (!suppressCards) cards[card.getString("kind")] = card },
@@ -160,15 +178,45 @@ class AssistantRuntime(
                 onChoice = { choice ->
                     // 比较口径已经选定后再消歧账户/商户，不能把前一步选择丢掉而反复追问。
                     if (comparison != null) choice.put("comparison", comparison)
+                    pendingChoice = choice
+                    needsUserChoice = choice.optBoolean("needsConfirmation")
                     onChoice(choice)
                 },
-                requiredMetric = metric,
-                onResult = { name, result, hasSummary ->
+                // 纯明细问题不需要统计摘要，即使模型切换成统计工具，也不能发送金额。
+                requiredMetric = if (suppressCards) "none" else metric,
+                allowResult = { args, result ->
                     val status = result.getString("status")
-                    // 修正后成功就使用新查询结果，不让同一工具的旧筛选错误盖住答案。
-                    if (status == "ok") failures.removeAll { it.first == name && it.second == "invalid_filter" }
-                    else failures += Triple(name, status, result.optString("message"))
-                    if (status == "ok") {
+                    val estimate = status == "needs_clarification" && result.optString("field") == "estimate"
+                    if (status == "ok" || estimate) {
+                        val invalid = failures.filter { it.status == "invalid_filter" }
+                        val card = result.optJSONObject("card")
+                        // 估算尚无金额卡，使用查询端解析的本机范围，在显示确认按钮前核对。
+                        val actual = if (estimate) result.getJSONObject("estimateScope") else card!!.getJSONObject("detail")
+                        // 无法确定原范围时保留错误；对比结果的基期也属于查询范围。
+                        val withinScope = invalid.all { failure ->
+                            failure.scope?.let { before ->
+                                isWithinScope(actual, before) &&
+                                    (!estimate || before.optString("unresolvedCategory").let { unresolved ->
+                                        unresolved.isEmpty() || actual.optString("keyword") == unresolved
+                                    }) &&
+                                    (!estimate || result.optString("estimateTool") != "ledger_compare" ||
+                                        result.optJSONObject("estimateBaseScope")?.let { isWithinScope(it, before) } == true) &&
+                                    (estimate || comparison != null || COMPARISON_REQUEST.containsMatchIn(intent) ||
+                                        comparisonDetails(card!!).all { isWithinScope(it, before) })
+                            } == true
+                        }
+                        if (withinScope) failures.removeAll(invalid.toSet())
+                        withinScope
+                    } else {
+                        val scope = if (status == "invalid_filter") {
+                            queryService.recoveryScope(args, queryPrevious, querySelection, originalRange, originalCategory, intent)
+                        } else null
+                        failures += QueryFailure(status, result.optString("message"), scope)
+                        true
+                    }
+                },
+                onResult = { name, result, hasSummary ->
+                    if (result.getString("status") == "ok") {
                         val card = result.getJSONObject("card")
                         // 与正文兜底使用同一次查询，不能借前一个工具的摘要回答本机专属结果。
                         if (comparisonCard == null || name == "ledger_compare") {
@@ -207,10 +255,14 @@ class AssistantRuntime(
                     override fun declaration() = tool.declaration()
                     override suspend fun execute(ctx: com.google.adk.kt.tools.ToolContext, args: Map<String, Any?>): Any {
                         if (toolsUsed.incrementAndGet() > MAX_TOOL_CALLS) return mapOf("status" to "unavailable")
+                        // 等待用户消歧或确认时，后续并行调用也不能放出金额或覆盖提议。
+                        if (pendingChoice != null) return AssistantOutbound.toolPayload(
+                            tool.name, "needs_clarification", null, needsConfirmation = needsUserChoice,
+                        )
                         // 只还原交给本机查询的副本，ADK 历史仍保留模型返回的占位符。
                         val localArgs = redaction.restoreArguments(args)
                         if (localArgs == null) {
-                            failures += Triple(tool.name, "invalid_filter", "无法识别查询中的遮盖内容，请重新输入筛选条件")
+                            failures += QueryFailure("invalid_filter", "无法识别查询中的遮盖内容，请重新输入筛选条件")
                             return AssistantOutbound.toolPayload(tool.name, "invalid_filter", null)
                         }
                         val queryArgs = JSONObject(localArgs.toString()).apply {
@@ -263,7 +315,15 @@ class AssistantRuntime(
                 .name(AGENT_NAME)
                 .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric,
                     answerStyle = { if (canUseStyle && modelCanAnswer) answerStyle() else "" },
-                ) { unsupportedTool = true })
+                    onUnsupportedTool = { unsupportedTool = true },
+                    localContext = { "本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。" },
+                    completionFeedback = {
+                        if (monthlyRange != null && cards["trend"] == null && failures.isEmpty() &&
+                            toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
+                            "尚缺逐月结果，现有总额不能回答各月金额；请自行选择可返回月度序列的工具，保持原问日期与筛选。"
+                        } else null
+                    },
+                ))
                 .instruction(instruction)
                 .tools(tools)
                 .build()
@@ -285,8 +345,17 @@ class AssistantRuntime(
                 }
                 if (unsupportedTool) return writeRefusal()
                 val error = events.firstNotNullOfOrNull { it.errorMessage?.takeIf(String::isNotBlank) }
-                val failure = failures.firstOrNull { it.second == "needs_clarification" } ?: failures.firstOrNull()
-                if (failure != null) return AssistantResult(status = failure.second, explanation = failure.third)
+                if (needsUserChoice && pendingChoice != null) {
+                    if (failures.any { it.status !in setOf("needs_clarification", "invalid_filter") }) {
+                        val failure = failures.first { it.status !in setOf("needs_clarification", "invalid_filter") }
+                        pendingChoice = null
+                        return AssistantResult(status = failure.status, explanation = "确认前查询未能完成，未进行估算；请重新提问。")
+                    }
+                    // 固定分类/日期等错误已作有限修正，但仍未确认估算时必须保留用户选择。
+                    return AssistantResult("needs_clarification", pendingChoice?.optString("message").orEmpty())
+                }
+                val failure = failures.firstOrNull { it.status == "needs_clarification" } ?: failures.firstOrNull()
+                if (failure != null) return AssistantResult(status = failure.status, explanation = failure.message)
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
                     return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
@@ -369,6 +438,43 @@ class AssistantRuntime(
         } finally {
             redaction.close()
         }
+    }
+
+    private data class QueryFailure(val status: String, val message: String, val scope: JSONObject? = null)
+
+    private fun naturalRecoveryRange(question: String): Pair<LocalDate, LocalDate>? {
+        val (word, period) = RECOVERY_PERIODS.entries.firstOrNull { question.startsWith(it.key) } ?: return null
+        if (namesTime(question.removePrefix(word)) || COMPARISON_REQUEST.containsMatchIn(question)) return null
+        return queryService.resolvePeriod(JSONObject().put("period", period))
+    }
+
+    private fun comparisonDetails(card: JSONObject): List<JSONObject> {
+        card.optJSONObject("baseDetail")?.let { return listOf(it) }
+        val periods = card.optJSONArray("basePeriods") ?: return emptyList()
+        return (0 until periods.length()).map { periods.getJSONObject(it).getJSONObject("detail") }
+    }
+
+    /** 使用本机实际筛选；每项都须保留或收窄，不能以其他条件变严抵消某项被删除。 */
+    private fun isWithinScope(actual: JSONObject, before: JSONObject): Boolean {
+        // 日期已被解析为 ISO 日期，字典顺序与日期顺序一致。
+        if (actual.getString("from") < before.getString("from") ||
+            actual.getString("through") > before.getString("through")) return false
+        if (actual.getString("state") != before.getString("state")) return false
+        for (key in listOf("direction", "merchant", "keyword", "accountUid", "reimbursement", "refund")) {
+            if (!before.isNull(key) && before.getString(key).isNotEmpty() && actual.optString(key) != before.getString(key)) return false
+        }
+        if (!before.isNull("category")) {
+            val category = before.getString("category")
+            val candidate = actual.optString("category")
+            if (candidate != category && !candidate.startsWith("$category/")) return false
+        }
+        if (!before.isNull("amountMin") && (actual.isNull("amountMin") || actual.getLong("amountMin") < before.getLong("amountMin"))) return false
+        if (!before.isNull("amountMax") && (actual.isNull("amountMax") || actual.getLong("amountMax") > before.getLong("amountMax"))) return false
+        fun values(scope: JSONObject, key: String) = scope.getJSONArray(key).let { array ->
+            (0 until array.length()).map(array::getString).toSet()
+        }
+        return values(actual, "tags").containsAll(values(before, "tags")) &&
+            values(actual, "exclude").containsAll(values(before, "exclude"))
     }
 
     private fun compareLastQueryThisMonth(
@@ -878,6 +984,12 @@ class AssistantRuntime(
         val MONTHLY_EXPENSE = Regex("花费|开销|支出|花了多少")
         val MONTHLY_CATEGORY = Regex("(?:${MONTHLY_REQUEST.pattern})\\s*([\\p{IsHan}A-Za-z0-9/]{2,24}?)(?:的)?\\s*(?:花费|开销|支出|收入|花了|有多少笔|多少笔)")
         val TIME_KEYS = listOf("from", "through", "period", "days", "months")
+        val RECOVERY_PERIODS = mapOf(
+            "今天" to "today", "昨天" to "yesterday", "本周" to "this_week", "这周" to "this_week",
+            "上周" to "last_week", "本月" to "this_month", "这个月" to "this_month",
+            "上月" to "last_month", "上个月" to "last_month", "本季度" to "this_quarter",
+            "这季度" to "this_quarter", "上季度" to "last_quarter", "今年" to "this_year", "去年" to "last_year",
+        )
         val TIME_WORDS = listOf(
             "今天", "昨天", "前天", "本周", "这周", "上周", "本月", "这个月", "上月", "上个月",
             "本季度", "这季度", "上季度", "今年", "去年", "最近", "近几", "近一", "近半",

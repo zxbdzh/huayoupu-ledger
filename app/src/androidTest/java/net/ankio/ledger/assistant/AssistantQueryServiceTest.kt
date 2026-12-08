@@ -526,9 +526,82 @@ class AssistantQueryServiceTest {
         assertEquals("higher", card.getString("trend"))
     }
 
-    /** keyword 可在备注中匹配，解决「吃了什么」这类内容查询。 */
-    @Test
-    fun keywordMatchesNote() = withStore { store ->
+    @Test fun estimateOfferCallsOnlyTheActualCurrentMonthThisMonth() = withStore { store ->
+        store.merge(listOf(
+            row("2025-12-02", 1000, merchant = "合成外卖甲"),
+            row("2026-12-03", 1200, merchant = "合成外卖乙"),
+        ))
+        val service = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        fun offer(from: String, through: String) = service.execute("ledger_summary", JSONObject()
+            .put("from", from).put("through", through).put("keyword", "外卖"))
+            .getString("message")
+
+        assertFalse(offer("2025-12-01", "2025-12-31").contains("本月"))
+        assertFalse(offer("2025-12-01", "2026-12-07").contains("本月"))
+        assertTrue(offer("2026-12-01", "2026-12-07").contains("本月"))
+    }
+
+    /** 不完整基期是用户可达的拒绝；有效基期才会生成确认提议及其本机范围。 */
+    @Test fun comparisonEstimateRejectsIncompleteBasePeriodBeforeOffering() = withStore { store ->
+        val today = LocalDate.now(zone)
+        val from = today.withDayOfMonth(1)
+        val baseFrom = from.minusMonths(1)
+        val baseThrough = from.minusDays(1)
+        store.merge(listOf(row(today.toString(), 1200, merchant = "合成外卖基期探测")))
+        val service = AssistantQueryService(store, zone)
+        fun execute(baseStart: String, baseEnd: String?) = service.execute(
+            "ledger_compare",
+            JSONObject().put("from", from.toString()).put("through", today.toString())
+                .put("direction", "expense").put("keyword", "外卖")
+                .put("baseFrom", baseStart).apply { baseEnd?.let { put("baseThrough", it) } },
+        )
+
+        assertEquals("只有基期起日", "invalid_filter", execute(baseFrom.toString(), null).getString("status"))
+        assertEquals("只有基期结束日", "invalid_filter", execute("", baseThrough.toString()).getString("status"))
+        assertEquals("非法基期日期", "invalid_filter", execute("2026-13-45", "2026-12-01").getString("status"))
+        val valid = execute(baseFrom.toString(), baseThrough.toString())
+        assertEquals("needs_clarification", valid.getString("status"))
+        assertTrue(valid.optJSONObject("estimateBaseScope") != null)
+    }
+
+    @Test fun keywordEstimateKeepsResolvedFiltersForTheConsentRerun() = withStore { store ->
+        val salary = net.ankio.ledger.data.LedgerAccount(name = "工资账户", amountCents = 0)
+        val other = net.ankio.ledger.data.LedgerAccount(name = "日用账户", amountCents = 0)
+        store.merge(listOf(
+            row("2026-11-02", 1200, merchant = "合成外卖甲").copy(accountUid = salary.uid),
+            row("2026-11-03", 1800, merchant = "合成乙", note = "明确外卖").copy(accountUid = salary.uid),
+            // 其他账户也有同关键词，避免只靠关键词就碰巧算出相同金额。
+            row("2026-11-04", 9000, merchant = "合成外卖丙").copy(accountUid = other.uid),
+        ), listOf(salary, other))
+        val service = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val proposed = service.execute("ledger_summary", JSONObject()
+            .put("period", "this_month").put("from", "2026-11-01").put("through", "2026-11-30")
+            .put("direction", "expense").put("keyword", "外卖").put("account", "工资账户")
+            .put("metric", "amount").put("reset", true))
+        assertEquals("needs_clarification", proposed.getString("status"))
+        val args = proposed.getJSONObject("estimateArgs")
+        assertEquals("2026-11-01", args.getString("from"))
+        assertEquals("2026-11-30", args.getString("through"))
+        assertEquals("工资账户", args.getString("account"))
+        assertEquals("外卖", args.getString("keyword"))
+        assertFalse(args.has("period"))
+        assertEquals("amount", args.getString("metric"))
+        assertFalse(args.has("reset"))
+
+        val confirmed = service.execute("ledger_summary", args,
+            selection = JSONObject().put("estimate", AssistantQueryService.ESTIMATE_CHOICES.first()))
+        val card = confirmed.getJSONObject("card")
+        assertEquals(3000L, card.getJSONObject("totals").getLong("expense"))
+        assertEquals("2026-11-01", card.getString("from"))
+        assertEquals("2026-11-30", card.getString("through"))
+        val appliedFilters = card.getJSONArray("filters")
+        assertTrue((0 until appliedFilters.length()).any {
+            appliedFilters.getJSONObject(it).getString("label") == "账户" &&
+                appliedFilters.getJSONObject(it).getString("value") == "工资账户"
+        })
+    }
+
+    @Test fun keywordMatchesNote() = withStore { store ->
         store.merge(listOf(row("2026-11-02", 1000, note = "重庆火锅"), row("2026-11-03", 2000)))
         val result = AssistantQueryService(store, zone).execute(
             "ledger_list",
@@ -553,6 +626,47 @@ class AssistantQueryServiceTest {
         ).getJSONObject("card").getJSONArray("rows")
         assertEquals(1, hit("瑞幸").length())
         assertEquals(1, hit("交通").length())
+    }
+
+    /** 外卖只统计明确带外卖字样的记录，堂食餐饮和无标记餐饮不能算进来。 */
+    @Test
+    fun takeoutKeywordCountsOnlyRecordsThatMentionTakeout() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 3400, merchant = "合成外卖甲", category = "餐饮/外卖"),
+            row("2026-11-03", 1200, merchant = "合成堂食", category = "餐饮"),
+            row("2026-11-04", 500, merchant = "地铁", category = "交通"),
+        ))
+        val service = AssistantQueryService(store, zone)
+        val proposed = service.execute(
+            "ledger_summary",
+            JSONObject().put("from", "2026-11-01").put("through", "2026-11-30").put("keyword", "外卖"),
+        )
+        // 关键词统计先给无金额的估算提议，同意后才按本机范围汇总。
+        assertEquals("needs_clarification", proposed.getString("status"))
+        assertFalse(proposed.has("card"))
+        val confirmed = service.execute(
+            "ledger_summary", proposed.getJSONObject("estimateArgs"),
+            selection = JSONObject().put("estimate", AssistantQueryService.ESTIMATE_CHOICES.first()),
+        )
+        // 4600 是全部餐饮总额；这里只能返回明确外卖的 3400。
+        val totals = confirmed.getJSONObject("card").getJSONObject("totals")
+        assertEquals(3400L, totals.getLong("expense"))
+        assertEquals(1, totals.getInt("expenseCount"))
+    }
+
+    /** 账本只有餐饮、没有可靠外卖标记时，问外卖应说明缺少依据，不能把餐饮总额当外卖。 */
+    @Test
+    fun takeoutQueryWithoutTakeoutEvidenceReturnsNoMatch() = withStore { store ->
+        store.merge(listOf(
+            row("2026-11-02", 1200, merchant = "合成堂食", category = "餐饮"),
+            row("2026-11-03", 800, merchant = "合成午餐", category = "餐饮"),
+        ))
+        val result = AssistantQueryService(store, zone).execute(
+            "ledger_summary",
+            JSONObject().put("from", "2026-11-01").put("through", "2026-11-30").put("keyword", "外卖"),
+        )
+        assertEquals("no_match", result.getString("status"))
+        assertFalse(result.has("card"))
     }
 
     /** % 和 _ 按字面匹配，不能当通配符把整表带出来。 */

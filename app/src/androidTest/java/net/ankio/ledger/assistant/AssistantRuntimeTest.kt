@@ -318,6 +318,67 @@ class AssistantRuntimeTest {
         assertFalse(transport.requests.last().toString().contains("合成七月"))
     }
 
+    /** 模型持续给出无效条件时，到调用上限必须有限结束并说明缺口，不能无限重试。 */
+    @Test
+    fun repeatedFailuresEndWithSpecificGapInsteadOfRetryingForever() = withStore { store ->
+        store.merge(listOf(row("2026-12-02", 3000, "合成小馆")))
+        // 每次都是无效分组，累计到工具调用上限（12 次 + 1）后应用必须收尾，不能继续假设模型会自行修正。
+        val transport = FakeTransport((1..13).map { i ->
+            FakeTransport.toolCall(
+                "ledger_breakdown",
+                """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}""",
+                "call_$i",
+            )
+        })
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月餐饮花了多少", onCard = { cards += it },
+            )
+        }
+        // 持续失败后有限结束：保留具体缺口，不无限重试，也不编造金额。
+        assertEquals("invalid_filter", result.status)
+        assertTrue(result.explanation.orEmpty(), result.explanation.orEmpty().contains("分组"))
+        // 工具调用到上限即停止，不会无限重试。
+        assertTrue("请求次数应受上限约束", transport.requests.size <= 14)
+        // 持续失败没有可核实结果，不能出卡，也不能把本机金额或商户名带出去。
+        assertTrue(cards.isEmpty())
+        assertFalse(transport.requests.last().toString().contains("合成小馆"))
+    }
+
+    /** 多目标只查到逐月支出时，逐月完整呈现，并明确预算对比无法完成及原因。 */
+    @Test
+    fun multiGoalKeepsMonthlyEvidenceAndExplainsMissingBudget() = withStore { store ->
+        store.merge(listOf(
+            row("2026-07-12", 3000, "合成七月"),
+            row("2026-08-12", 5000, "合成八月"),
+            row("2026-10-15", 8000, "合成十月"),
+            row("2026-12-02", 2000, "合成十二月"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall(
+                "ledger_trend",
+                """{"from":"2026-07-01","through":"2026-12-07","category":"餐饮","direction":"expense","groupBy":"month"}""",
+            ),
+            FakeTransport.toolCall("ledger_budget", """{"period":"this_month"}""", "call_2"),
+            FakeTransport.text("每月餐饮和预算如下\n[[cards:trend]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这半年每月餐饮花多少，跟预算比呢",
+                onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        // 逐月数据完整：7 月到 12 月共 6 个桶，无账单月份补 0。
+        val trend = cards.first { it.getString("kind") == "trend" }
+        assertEquals(6, trend.getJSONArray("series").length())
+        // 预算对比无法完成时说明实际原因，不编造预算数字。
+        assertTrue(result.explanation, result.explanation.contains("尚未设置每月支出限额"))
+        assertFalse(transport.requests.last().toString().contains("合成七月"))
+    }
+
     /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */
     @Test
     fun keywordEstimateNeedsAppConfirmationBeforeAnyAmountLeavesThePhone() = withStore { store ->

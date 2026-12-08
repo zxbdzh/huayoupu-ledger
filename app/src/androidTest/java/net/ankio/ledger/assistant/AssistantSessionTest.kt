@@ -341,6 +341,66 @@ class AssistantSessionTest {
         }
     }
 
+    /** 查询期间撤销后，迟到的模型结果不能应用，也不能再发出新请求。 */
+    @Test fun cancelDuringQueryDropsLateResultWithoutPublishing() {
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val savedVision = vision.config()
+        val savedSettings = assistant.settings.config()
+        val savedTransport = assistant.transport
+        val sessions = mutableListOf<String>()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val tag = "合成撤销${System.nanoTime().toString().takeLast(8)}"
+        val today = LocalDate.now()
+        val at = today.withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val rowId = app.store.saveEdited(LedgerRecord(capture = Capture(Source.MANUAL, "cancel-test", "", at),
+            bill = ParsedBill(1200, Direction.EXPENSE, "合成撤销商户", "餐饮", at, null, true, "", true),
+            state = RecordState.POSTED, tags = listOf(tag))).id
+        try {
+            val url = "https://assistant.example.invalid/v1"
+            vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests.incrementAndGet()
+                    started.countDown()
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    val args = JSONObject().put("period", "this_month").put("direction", "expense")
+                        .put("category", "餐饮").put("tags", org.json.JSONArray().put(tag))
+                    return JSONObject().put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject()
+                        .put("tool_calls", org.json.JSONArray().put(JSONObject().put("id", "late")
+                            .put("function", JSONObject().put("name", "ledger_summary").put("arguments", args.toString())))))))
+                }
+            }
+            val id = assistant.sessions.create().getString("id").also { sessions += it; assistant.showSession(it) }
+            assertNull(assistant.ask(id, "这个月餐饮花了多少"))
+            assertTrue("模型请求应已开始", started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assistant.cancel()
+            release.countDown()
+            Thread.sleep(600)
+            // 迟到的结果不能写进会话：末轮保持运行中且没有卡片。
+            val turns = assistant.sessions.load(id)!!.getJSONArray("turns")
+            val last = turns.getJSONObject(turns.length() - 1)
+            assertFalse("迟到结果不能应用", last.optString("state") == "completed")
+            assertEquals(0, last.optJSONArray("cards")?.length() ?: 0)
+            // 撤销后不再向模型发新请求。
+            assertEquals(1, requests.get())
+        } finally {
+            release.countDown()
+            assistant.cancel()
+            assistant.transport = savedTransport
+            sessions.forEach(assistant.sessions::delete)
+            app.store.delete(rowId)
+            vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
+                savedVision.model, savedVision.retries, null)
+            vision.clearApiKey()
+            assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+        }
+    }
+
     /** 估算确认绑定本机会话末轮，接受后完整汇总，旧按钮和模型自称同意都不放行。 */
     @Test fun estimateConsentUsesLatestOfferAndFullLocalEvidence() {
         val assistant = app.assistant

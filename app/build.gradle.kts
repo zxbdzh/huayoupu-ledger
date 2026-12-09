@@ -61,8 +61,8 @@ android {
         minSdk = 30
         targetSdk = 36
         // Fork 与官方共用同一套版本号格式，只有更新渠道不同。
-        val versionNameValue = if (forkRelease) "0.5.149" else "0.5.114"
-        versionCode = if (forkRelease) 156 else 120
+        val versionNameValue = if (forkRelease) "0.5.150" else "0.5.114"
+        versionCode = if (forkRelease) 157 else 120
         versionName = versionNameValue
         // 更新源随发行渠道固定，避免 fork 包误拉取官方签名的安装包。
         buildConfigField("String", "UPDATE_REPOSITORY", if (forkRelease) "\"zxbdzh/huayoupu-ledger\"" else "\"\"")

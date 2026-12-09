@@ -1022,7 +1022,7 @@ class AssistantRuntime(
         val MONTH_CHANGE_REASON = Regex("(?:为什么|为啥|怎么会)\\s*(?:这个月|本月)\\s*(?:多|少)了[吗呢嘛]?[？?。！!]*")
         val COMPARISON_CHOICES = listOf("本月至今与上月同期", "本月至今与前三个月同期月均")
         val ADVICE_CHOICES = listOf("想听建议", "只看事实")
-        val VAGUE_COMPARISON = Regex("(?:最近|近期|这阵子|这段时间).*?(?:花得?多|花多|花费多|支出多|开销大)")
+        val VAGUE_COMPARISON = Regex("(?:最近|近期|这阵子|这段时间).*?(?:花得?多(?!少)|花多(?!少)|花费多(?!少)|支出多(?!少)|开销大)")
         val EXPLICIT_BASELINE = Regex("(?:和|与|比|对比).*(?:上月|上个月|前三个月|去年|预算|限额)")
         val ALL_ACCOUNTS = Regex("(?:(?:那就|那)?(?:改看|改查|换成|看|查)?\\s*(?:全部|所有)账户|(?:不限制|不限)账户)[吧呢]?")
         val QUERY_PRESENTATION_KEYS = setOf("groupBy", "limit", "sort", "metric")

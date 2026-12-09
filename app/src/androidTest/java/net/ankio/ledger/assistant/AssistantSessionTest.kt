@@ -585,6 +585,62 @@ class AssistantSessionTest {
         }
     }
 
+    /** 「最近三个月每月」同样按 3 个整月回答，不能被当成模糊对比。 */
+    @Test fun realModelRecentMonthsMonthly() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        assumeTrue(priorVision.hasApiKey)
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("真实模型近三月验收").getString("id")
+        assistant.showSession(session)
+        val tag = "真实近三月${System.nanoTime().toString().takeLast(8)}"
+        val today = LocalDate.now()
+        fun seed(monthsAgo: Long, amount: Long, merchant: String) {
+            val day = today.minusMonths(monthsAgo).withDayOfMonth(1)
+            val at = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "real-model-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, tags = listOf(tag),
+            )).id
+        }
+        fun waitTurn(end: Long): JSONObject {
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(session)!!.getJSONArray("turns")
+                if (turns.length() > 0) {
+                    val last = turns.getJSONObject(turns.length() - 1)
+                    if (last.optString("state") != "running") return last
+                }
+                Thread.sleep(200)
+            }
+            throw AssertionError("真实模型未在时限内完成")
+        }
+        try {
+            seed(2, 8000, "合成两月前")
+            seed(1, 6000, "合成上月")
+            seed(0, 2000, "合成本月")
+            assertNull(assistant.ask(session, "最近三个月每月餐饮花多少"))
+            val turn = waitTurn(System.currentTimeMillis() + 120_000)
+            assertEquals(turn.toString(), "ok", turn.getString("status"))
+            val cards = turn.getJSONArray("cards")
+            val trend = (0 until cards.length()).map { cards.getJSONObject(it) }
+                .firstOrNull { it.optString("kind") == "trend" }
+            checkNotNull(trend) { "真实模型应给出逐月趋势卡片：$turn" }
+            assertEquals(3, trend.getJSONArray("series").length())
+        } finally {
+            assistant.cancel()
+            assistant.sessions.delete(session)
+            ids.forEach { app.store.delete(it) }
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+        }
+    }
+
     /** 估算确认绑定本机会话末轮，接受后完整汇总，旧按钮和模型自称同意都不放行。 */
     @Test fun estimateConsentUsesLatestOfferAndFullLocalEvidence() {
         val assistant = app.assistant

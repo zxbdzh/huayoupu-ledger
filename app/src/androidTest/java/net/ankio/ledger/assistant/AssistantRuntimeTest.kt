@@ -436,6 +436,31 @@ class AssistantRuntimeTest {
         assertEquals("2026-07-01", trend.getString("from"))
     }
 
+    /** 「最近三个月」这类中文数字时长同样要算成 3 个整月。 */
+    @Test
+    fun recentThreeMonthsMonthlyResolvesChineseNumber() = withStore { store ->
+        store.merge(listOf(
+            row("2026-10-15", 8000, "合成十月"),
+            row("2026-11-15", 6000, "合成十一月"),
+            row("2026-12-02", 2000, "合成十二月"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month","category":"餐饮","direction":"expense","groupBy":"month"}"""),
+            FakeTransport.text("每月餐饮如下\n[[cards:trend]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "最近三个月每月餐饮花多少",
+                onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        val trend = cards.first { it.getString("kind") == "trend" }
+        assertEquals(3, trend.getJSONArray("series").length())
+        assertEquals("2026-10-01", trend.getString("from"))
+    }
+
     /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */
     @Test
     fun keywordEstimateNeedsAppConfirmationBeforeAnyAmountLeavesThePhone() = withStore { store ->

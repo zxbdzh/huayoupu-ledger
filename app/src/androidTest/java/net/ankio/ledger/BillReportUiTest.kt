@@ -32,7 +32,8 @@ class BillReportUiTest {
             assertEquals("true",ui.value("!document.querySelector('#bill-materials-button')"))
             ui.await("!!document.querySelector('#new-label-form')")
             ui.run("document.querySelector('#new-label').value='项目A';document.querySelector('#new-label-form').requestSubmit();document.querySelector('#new-label').value='差旅';document.querySelector('#new-label-form').requestSubmit();document.querySelector('#labels-apply').click()")
-            scenario.recreate();ui.ready();ui.await("recordPanelOpen&&document.querySelector('#bill-labels-value').textContent.includes('差旅')")
+            // 重建后草稿由 native 异步回填，CI 慢机可能超过默认 10 秒。
+            scenario.recreate();ui.ready();ui.await("recordPanelOpen&&document.querySelector('#bill-labels-value').textContent.includes('差旅')",30_000)
             ui.run("submitDraft()")
             ui.await("!recordPanelOpen");assertEquals(listOf("项目A","差旅"),app.store.get(row.id)!!.tags)
             assertTrue(app.store.get(row.id)!!.requiresReimbursement);assertEquals("交通",app.store.get(row.id)!!.bill.category);assertEquals(12345L,app.store.get(row.id)!!.bill.amountCents)

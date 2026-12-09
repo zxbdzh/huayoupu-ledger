@@ -318,12 +318,20 @@ class AssistantRuntime(
                     onUnsupportedTool = { unsupportedTool = true },
                     localContext = { "本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。" },
                     completionFeedback = {
-                        // 某个工具不支持该范围（如预算只认每月总支出）不等于其他目标可以不答；逐月仍缺时必须补齐。
-                        if (monthlyRange != null && cards["trend"] == null &&
-                            failures.none { it.status == "invalid_filter" } &&
+                        // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
+                        val goals = buildList {
+                            if (monthlyRange != null) add("逐月金额" to { cards["trend"] != null })
+                            if ("预算" in question || "限额" in question) add("预算限额" to { answeredBudget })
+                            if (COMPARISON_REQUEST.containsMatchIn(question)) {
+                                add("两期对比" to { cards["compare"] != null || comparisonCard != null })
+                            }
+                            if (RANKING_REQUEST.containsMatchIn(question)) add("分类或商户排行" to { cards["breakdown"] != null })
+                        }
+                        val missing = goals.filter { !it.second() }.map { it.first }
+                        if (missing.isNotEmpty() && failures.none { it.status == "invalid_filter" } &&
                             toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
-                            "尚缺逐月结果，现有总额不能回答各月金额；请自行选择可返回月度序列的工具，保持原问日期与筛选。" +
-                                if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替逐月金额。" else ""
+                            "这次还缺：${missing.joinToString("、")}。请分别用合适的工具查完再回答，不能用已查到的结果代替；确实查不到时说明原因。" +
+                                if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替缺的项。" else ""
                         } else null
                     },
                 ))
@@ -956,6 +964,8 @@ class AssistantRuntime(
         const val MAX_HISTORY_TURNS = 1
         const val MAX_CARDS = 2
         val COMPARISON_REQUEST = Regex("对比|比较|比上|比\\s*\\d+月|(?:多|少)花.*(?:上月|上个月)|(?:支出|收入).*(?:多了多少|少了多少)")
+        // 排行类问法；只覆盖明确的分组诉求，避免把「分类」二字本身当成排行。
+        val RANKING_REQUEST = Regex("哪类|哪一类|哪些商户|排行|排名|花在|主要花|占比")
         const val CAPABILITY_ANSWER = "我可以帮你查账。比如，你想看看这个月在吃饭或打车上花了多少吗？"
         val CAPABILITY_QUESTION = Regex("(?:那(?:么)?[，, ]*)?(?:你(?:都|还)?[能会]做(?:什么|啥)|你(?:有什么|有哪些)功能|你是谁|你叫什么(?:名字)?)[呢嘛吗]?")
         // shortcut: 只识别明确的文字处理请求，避免把商户名里的「翻译」当成指令。

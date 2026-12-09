@@ -314,7 +314,7 @@ class AssistantRuntimeTest {
         assertTrue(result.explanation, result.explanation.contains("7月支出30.00 元"))
         val system = transport.requests[2].getJSONArray("messages").getJSONObject(0).getString("content")
         assertTrue(system, system.contains("本机今天：2026-12-07"))
-        assertTrue(system, system.contains("尚缺逐月结果"))
+        assertTrue(system, system.contains("这次还缺：逐月金额"))
         assertFalse(transport.requests.last().toString().contains("合成七月"))
     }
 
@@ -377,6 +377,36 @@ class AssistantRuntimeTest {
         // 预算对比无法完成时说明实际原因，不编造预算数字。
         assertTrue(result.explanation, result.explanation.contains("尚未设置每月支出限额"))
         assertFalse(transport.requests.last().toString().contains("合成七月"))
+    }
+
+    /** 模型只查了预算就准备收尾时，应用要按用户问题补查逐月，不能只答一半。 */
+    @Test
+    fun missingMonthlyGoalIsRequestedBeforeModelFinishes() = withStore { store ->
+        store.merge(listOf(
+            row("2026-07-12", 3000, "合成七月"),
+            row("2026-08-12", 5000, "合成八月"),
+            row("2026-10-15", 8000, "合成十月"),
+            row("2026-12-02", 2000, "合成十二月"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_budget", """{"period":"this_month"}"""),
+            // 模型准备结束，但用户还问了逐月；应用应补一次具体缺口，而不是直接收尾。
+            FakeTransport.text("这个月还没有设置预算。"),
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month"}""", "call_2"),
+            FakeTransport.text("每月餐饮如下\n[[cards:trend]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model",
+                "7月起到现在，每个月餐饮花多少，跟预算比呢", onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        val trend = cards.first { it.getString("kind") == "trend" }
+        assertEquals(6, trend.getJSONArray("series").length())
+        // 补查确实发生：预算一轮、结束文本一轮、补查逐月一轮、最终文本一轮。
+        assertTrue("请求次数=${transport.requests.size}", transport.requests.size >= 4)
     }
 
     /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */

@@ -345,7 +345,7 @@ class AssistantRuntime(
                 else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
                 else ""
             val outcome = withTimeout(TIMEOUT_MS) { loop.run(system, prompt) }
-                if (unsupportedTool) return writeRefusal()
+                if (unsupportedTool || outcome.unsupportedTool) return writeRefusal()
                 val error = outcome.error
                 if (needsUserChoice && pendingChoice != null) {
                     if (failures.any { it.status !in setOf("needs_clarification", "invalid_filter") }) {

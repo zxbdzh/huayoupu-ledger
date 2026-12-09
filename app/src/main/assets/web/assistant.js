@@ -104,10 +104,20 @@ const AssistantScreen = (() => {
 
   function draw() {
     if (!snapshot) return;
+    drawTitle();
     drawList();
     drawLog();
     drawComposer();
     drawSetup();
+  }
+
+  /** 顶部显示当前会话标题，切换会话时能一眼确认自己在哪一条。 */
+  function drawTitle() {
+    const heading = el('asst-title');
+    if (!heading) return;
+    const current = (snapshot.sessions || []).find((item) => item.id === currentId);
+    // 标题来自用户问句或手动改名，只当纯文本写入。
+    heading.textContent = (current && current.title) || '账本助手';
   }
 
   /** 会话按最后活动时间分组，和列表本身的时间倒序一致。 */

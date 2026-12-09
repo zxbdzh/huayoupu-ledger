@@ -81,9 +81,20 @@
 #manual .manual-amount .entry-number{font-size:52px;gap:4px}#manual .manual-amount .entry-number input{font-size:52px;font-weight:750;line-height:1.25;letter-spacing:-1px;min-width:0}#manual .manual-amount .entry-number>span{font-size:52px;font-weight:750;line-height:1.25}#manual .manual-note{border-top:1px solid #e8ecec;padding:9px 0 0;margin-top:8px;min-height:31px}#manual .manual-note input{font-size:13px;padding:0;min-height:24px}#manual-note-count{display:none}
 /* 分类区独立滚动；收入不能再沿用旧的 overflow:visible，否则展开会把保存键挤出面板。 */
 #manual-panel .manual-body{overflow:hidden}
-#manual .category-grid{grid-auto-rows:max-content;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px 13px;padding:8px 0 7px;overflow:auto;overscroll-behavior:contain;align-content:start;min-height:64px;flex:1}
-#manual .category-choice{padding:7px 2px;min-height:66px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;background:#f0f3f5;border-radius:17px;font-size:11px;line-height:1.3;color:#353e4a}
-#manual .category-choice>span{width:30px;height:28px;background:transparent;box-shadow:none;color:#414b58;font-size:23px;border-radius:0;margin:0;min-height:0}#manual .category-choice.active{background:#baf6df;color:#07513e;box-shadow:0 6px 15px #70e7be26}#manual .category-choice.active>span{color:#fff}
+#manual .category-grid{grid-auto-rows:max-content;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px 2px;padding:8px 0 14px;overflow:auto;overscroll-behavior:contain;align-content:start;min-height:64px;flex:0 1 auto}
+/* 分类少（如收入仅 3 个）时，把金额与键盘这组推到底部，空白留在中间而不是堆在分类下方。 */
+#manual .manual-amount{margin-top:auto}
+#manual .category-choice{padding:4px 2px;min-height:84px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:7px;background:transparent;border-radius:14px;font-size:12px;line-height:1.3;color:#4b566a}
+#manual .category-choice>span{width:54px;height:54px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#f4f7fa,#eaeef4);box-shadow:none;color:#5b6676;font-size:24px;border-radius:50%;margin:0;min-height:0}#manual .category-choice.active{background:transparent;color:#1f9e7d;box-shadow:none}#manual .category-choice.active>span{background:linear-gradient(135deg,#d0f1e7,#b6e4d8);color:#1f9e7d;box-shadow:0 4px 12px #81ccaf33}
+/* 对齐卡皮：分类在上，金额紧跟其下，再是账户/日期，键盘贴底。用 order 重排，DOM 和联动逻辑保持不变。 */
+#manual .category-grid{order:1}
+#manual .manual-amount{order:2}
+#manual .manual-account-time{order:3}
+#manual .entry-import{order:4}
+#manual .entry-keyboard{order:5}
+/* 分类区可滚动但不显示滚动条，避免未溢出时右侧多出一条灰线。 */
+#manual .category-grid{scrollbar-width:none}
+#manual .category-grid::-webkit-scrollbar{display:none}
 /* 二级展开占满网格整行，一级按钮不会被挤成半行。 */
 #manual .category-children{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:6px 0 8px;border-top:1px dashed #dde7ea;margin-top:1px}
 #manual .category-choice.category-child{min-height:48px;padding:4px 3px;font-size:11px;line-height:1.25;background:#e8eff2;border-radius:12px;flex-direction:column;gap:2px;overflow-wrap:anywhere}
@@ -99,7 +110,7 @@
 .breakdown-all{margin-top:6px;border-top:1px solid #e8eef1}
 #manual .entry-keyboard{grid-auto-rows:min(7.4vh,58px);flex:0 0 auto;gap:6px;margin-top:7px;padding-top:0;border:0;background:transparent}#manual .entry-keyboard>button{min-height:47px;height:100%;max-height:none;border-radius:14px;background:#ffffffcf;font-size:27px;line-height:1.1}#manual .entry-keyboard .entry-save{height:auto;max-height:none;background:linear-gradient(135deg,#c2ffe6,#9aefd1);color:#114d3b;font-size:17px;font-weight:650;border-radius:20px;padding:8px}
 /* 紧凑覆写必须位于键盘基础样式之后，避免保存文字被后面的字号重新放大。 */
-@media(max-height:700px){#manual .manual-amount .manual-note{margin-top:4px;padding-top:4px;min-height:24px}#manual .category-choice:not(.category-child){min-height:54px;padding:4px 2px;gap:2px}#manual .category-choice>span{height:20px;font-size:20px}#manual .manual-amount{padding:8px 14px}#manual .manual-amount .entry-number,#manual .manual-amount .entry-number input,#manual .manual-amount .entry-number>span{font-size:38px}#manual .entry-number input{height:48px;min-height:48px}#manual .manual-account-time{margin:6px 0}#manual .entry-import{padding:7px 10px;margin-top:4px}#manual .entry-import small{display:none}#manual .entry-import>button{width:32px;height:32px;font-size:18px}#manual .entry-keyboard{grid-auto-rows:44px}#manual .entry-keyboard>button{min-height:44px}#manual .entry-keyboard .entry-save{font-size:13px;white-space:nowrap;padding:6px}#manual.category-expanded .entry-import,#manual.category-expanded .manual-note{display:none!important}}
+@media(max-height:700px){#manual .manual-amount .manual-note{margin-top:4px;padding-top:4px;min-height:24px}#manual .category-choice:not(.category-child){min-height:54px;padding:4px 2px;gap:2px}#manual .category-choice>span{width:42px;height:42px;font-size:18px}#manual .manual-amount{padding:8px 14px}#manual .manual-amount .entry-number,#manual .manual-amount .entry-number input,#manual .manual-amount .entry-number>span{font-size:38px}#manual .entry-number input{height:48px;min-height:48px}#manual .manual-account-time{margin:6px 0}#manual .entry-import{padding:7px 10px;margin-top:4px}#manual .entry-import small{display:none}#manual .entry-import>button{width:32px;height:32px;font-size:18px}#manual .entry-keyboard{grid-auto-rows:44px}#manual .entry-keyboard>button{min-height:44px}#manual .entry-keyboard .entry-save{font-size:13px;white-space:nowrap;padding:6px}#manual.category-expanded .entry-import,#manual.category-expanded .manual-note{display:none!important}}
 [hidden]{display:none!important}
 @media(max-width:370px){.preference-controls button{font-size:10px}.preference-surface{gap:3px;padding:5px 3px}.account-detail-toolbar{flex-wrap:wrap;gap:7px}.account-detail-toolbar>div{flex:1;justify-content:space-between}.account-balance-line strong{font-size:25px}#assets .v21-header h1{font-size:23px}#assets #add-account{padding:0 8px;font-size:11px}}
 

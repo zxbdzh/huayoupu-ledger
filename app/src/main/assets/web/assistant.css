@@ -273,3 +273,6 @@
 .asst-commands b{color:#16866c;font-variant-numeric:tabular-nums}
 .asst-commands em{margin-left:auto;font-style:normal;font-size:11.5px;color:#9aa1ab}
 .asst-commands-empty{margin:0;padding:10px 12px;font-size:13px;color:#9aa1ab}
+
+/* 每轮时间：居中浅灰，只做定位不抢内容。 */
+.asst-time{display:block;text-align:center;font-size:11px;color:#9aa1ab;font-variant-numeric:tabular-nums;letter-spacing:.2px}

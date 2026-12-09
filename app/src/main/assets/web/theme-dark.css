@@ -971,3 +971,5 @@ html[data-theme="dark"] .asst-commands button{color:#e7edf4}
 html[data-theme="dark"] .asst-commands button:active{background:rgba(255,255,255,.06)}
 html[data-theme="dark"] .asst-commands b{color:#4fd1ad}
 html[data-theme="dark"] .asst-commands em,html[data-theme="dark"] .asst-commands-empty{color:#9aa7b6}
+
+html[data-theme="dark"] .asst-time{color:#7c8698}

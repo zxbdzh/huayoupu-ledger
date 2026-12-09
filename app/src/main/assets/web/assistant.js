@@ -285,6 +285,7 @@ const AssistantScreen = (() => {
       : '';
     const followUps = followUpsFor(turn);
     return `<div class="asst-turn${isNew ? ' is-new' : ''}">
+      ${turn.createdAt ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
       <div class="asst-question">${escapeHtml(turn.question || '')}</div>
       <div class="asst-answer">
         ${notes.map((note) => `<p class="asst-note${note.error ? ' is-error' : ''}">${escapeHtml(note.text)}</p>`).join('')}
@@ -573,7 +574,8 @@ const AssistantScreen = (() => {
     const sendButton = el('asst-send');
     const stopButton = el('asst-stop');
     if (!input) return;
-    input.disabled = setupOpen || busy;
+    // 查询中仍可输入，至少能发 /停止。
+    input.disabled = setupOpen;
     sendButton.hidden = busy;
     stopButton.hidden = !busy;
     sendButton.disabled = setupOpen || busy;
@@ -741,6 +743,7 @@ const AssistantScreen = (() => {
     { key: '/新', label: '新会话', hint: '清空当前对话重新开始', run: () => newSession() },
     { key: '/历史', label: '对话列表', hint: '切换、重命名或删除会话', run: () => openHistory() },
     { key: '/设置', label: '助手设置', hint: '模型、授权与本机偏好', run: () => toggleSetup() },
+    { key: '/停止', label: '停止查询', hint: '取消正在进行的查询', run: () => stop() },
   ];
 
   function drawCommands() {
@@ -748,10 +751,11 @@ const AssistantScreen = (() => {
     const input = el('asst-question');
     if (!box || !input) return;
     const text = input.value.trim();
-    const show = text.startsWith('/') && !busy;
+    const show = text.startsWith('/');
     box.hidden = !show;
     if (!show) return;
-    const list = COMMANDS.filter((item) => item.key.startsWith(text));
+    // 查询中只允许停止，避免新会话或切换把正在跑的任务弄乱。
+    const list = COMMANDS.filter((item) => item.key.startsWith(text) && (!busy || item.key === '/停止'));
     box.innerHTML = list.length
       ? list.map((item, index) => `<button type="button" data-cmd="${index}">` +
           `<b>${item.key}</b><span>${item.label}</span><em>${item.hint}</em></button>`).join('')
@@ -936,9 +940,22 @@ const AssistantScreen = (() => {
         const text = el('asst-question').value.trim();
         // 斜杠开头只执行本地命令，不能当成查账问题发给模型。
         if (text.startsWith('/')) { runCommand(text); return; }
+        if (busy) { notify('正在查询，请稍候'); return; }
         send();
       }
     });
+  }
+
+  /** 今天只显示时分，更早的补上月日，避免误读成今天的对话。 */
+  function formatTime(ms) {
+    const date = new Date(Number(ms));
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (value) => String(value).padStart(2, '0');
+    const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const now = new Date();
+    const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() &&
+      date.getDate() === now.getDate();
+    return sameDay ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
   }
 
   function escapeHtml(value) {

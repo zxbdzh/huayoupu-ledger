@@ -1,9 +1,7 @@
 package net.ankio.ledger.assistant
 
-import com.google.adk.kt.agents.LlmAgent
 import com.google.adk.kt.agents.RunConfig
 import com.google.adk.kt.agents.StreamingMode
-import com.google.adk.kt.runners.InMemoryRunner
 import com.google.adk.kt.sessions.SessionKey
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.Part
@@ -257,19 +255,17 @@ class AssistantRuntime(
                     }
                 },
             ).map { tool ->
-                object : com.google.adk.kt.tools.FunctionTool(tool.name, tool.description) {
-                    override fun declaration() = tool.declaration()
-                    override suspend fun execute(ctx: com.google.adk.kt.tools.ToolContext, args: Map<String, Any?>): Any {
-                        if (toolsUsed.incrementAndGet() > MAX_TOOL_CALLS) return mapOf("status" to "unavailable")
+                LoopTool(tool.declaration().name) { args ->
+                        if (toolsUsed.incrementAndGet() > MAX_TOOL_CALLS) return@LoopTool mapOf("status" to "unavailable")
                         // 等待用户消歧或确认时，后续并行调用也不能放出金额或覆盖提议。
-                        if (pendingChoice != null) return AssistantOutbound.toolPayload(
+                        if (pendingChoice != null) return@LoopTool AssistantOutbound.toolPayload(
                             tool.name, "needs_clarification", null, needsConfirmation = needsUserChoice,
                         )
                         // 只还原交给本机查询的副本，ADK 历史仍保留模型返回的占位符。
                         val localArgs = redaction.restoreArguments(args)
                         if (localArgs == null) {
                             failures += QueryFailure("invalid_filter", "无法识别查询中的遮盖内容，请重新输入筛选条件")
-                            return AssistantOutbound.toolPayload(tool.name, "invalid_filter", null)
+                            return@LoopTool AssistantOutbound.toolPayload(tool.name, "invalid_filter", null)
                         }
                         val queryArgs = JSONObject(localArgs.toString()).apply {
                             // 只换账户时，工具仍可选择展示方式，但不能改动已确认的查询范围。
@@ -306,8 +302,7 @@ class AssistantRuntime(
                                 put("metric", metric)
                             }
                         }
-                        return tool.execute(ctx, queryArgs.keys().asSequence().associateWith { queryArgs.get(it) })
-                    }
+                        return@LoopTool tool.run(queryArgs.keys().asSequence().associateWith { queryArgs.get(it) })
                 }
             }
             val intentForMerchantHabit = MERCHANT_HABIT_QUESTION.containsMatchIn(intent)
@@ -317,51 +312,41 @@ class AssistantRuntime(
             val instruction = AssistantPrompt.INSTRUCTION + if (intentForMerchantHabit) {
                 "\n本轮用户询问常去商户，使用 ledger_breakdown 按 merchant 分组，正文末尾用 [[cards:breakdown]]。"
             } else ""
-            val agent = LlmAgent.builder()
-                .name(AGENT_NAME)
-                .model(AssistantModel(transport, baseUrl, apiKey, model, tools.map { it.declaration() }, redaction, metric,
-                    answerStyle = { if (canUseStyle && modelCanAnswer) answerStyle() else "" },
-                    onUnsupportedTool = { unsupportedTool = true },
-                    localContext = { "本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。" },
-                    completionFeedback = {
-                        // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
-                        val goals = buildList {
-                            if (monthlyRange != null) add("逐月金额" to { cards["trend"] != null })
-                            if ("预算" in question || "限额" in question) add("预算限额" to { answeredBudget })
-                            if (COMPARISON_REQUEST.containsMatchIn(question)) {
-                                add("两期对比" to { cards["compare"] != null || comparisonCard != null })
-                            }
-                            if (RANKING_REQUEST.containsMatchIn(question)) add("分类或商户排行" to { cards["breakdown"] != null })
+            val declarations = AssistantTools.declarations()
+            val style = if (canUseStyle) when (answerStyle()) {
+                "brief" -> "\n回答偏好：先给结论，正文尽量简短。"
+                "detailed" -> "\n回答偏好：说明结论、期间和已知依据。"
+                else -> ""
+            } else ""
+            val system = instruction + style +
+                "\n本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。"
+            val loop = AssistantLoop(
+                transport, baseUrl, apiKey, model, tools, declarations, redaction, MAX_LLM_CALLS, metric,
+                completionFeedback = {
+                    // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
+                    val goals = buildList {
+                        if (monthlyRange != null) add("逐月金额" to { cards["trend"] != null })
+                        if ("预算" in question || "限额" in question) add("预算限额" to { answeredBudget })
+                        if (COMPARISON_REQUEST.containsMatchIn(question)) {
+                            add("两期对比" to { cards["compare"] != null || comparisonCard != null })
                         }
-                        val missing = goals.filter { !it.second() }.map { it.first }
-                        if (missing.isNotEmpty() && failures.none { it.status == "invalid_filter" } &&
-                            toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
-                            "这次还缺：${missing.joinToString("、")}。请分别用合适的工具查完再回答，不能用已查到的结果代替；确实查不到时说明原因。" +
-                                if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替缺的项。" else ""
-                        } else null
-                    },
-                ))
-                .instruction(instruction)
-                .tools(tools)
-                .build()
-            val runner = InMemoryRunner(agent, APP_NAME)
-            try {
-                val sessionId = UUID.randomUUID().toString()
-                runner.sessionService.createSession(SessionKey(APP_NAME, USER_ID, sessionId))
-                val prompt = replay(history, question, needsContext, redaction) +
-                    if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。"
-                    else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
-                    else ""
-                val events = withTimeout(TIMEOUT_MS) {
-                    runner.runAsync(
-                        APP_NAME, USER_ID, sessionId,
-                        Content(role = "user", parts = listOf(Part(text = prompt))),
-                        emptyMap(),
-                        RunConfig(streamingMode = StreamingMode.SSE, maxLlmCalls = MAX_LLM_CALLS),
-                    ).toList()
-                }
+                        if (RANKING_REQUEST.containsMatchIn(question)) add("分类或商户排行" to { cards["breakdown"] != null })
+                    }
+                    val missing = goals.filter { !it.second() }.map { it.first }
+                    if (missing.isNotEmpty() && failures.none { it.status == "invalid_filter" } &&
+                        toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
+                        "这次还缺：${missing.joinToString("、")}。请分别用合适的工具查完再回答，不能用已查到的结果代替；确实查不到时说明原因。" +
+                            if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替缺的项。" else ""
+                    } else null
+                },
+            )
+            val prompt = replay(history, question, needsContext, redaction) +
+                if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。"
+                else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
+                else ""
+            val outcome = withTimeout(TIMEOUT_MS) { loop.run(system, prompt) }
                 if (unsupportedTool) return writeRefusal()
-                val error = events.firstNotNullOfOrNull { it.errorMessage?.takeIf(String::isNotBlank) }
+                val error = outcome.error
                 if (needsUserChoice && pendingChoice != null) {
                     if (failures.any { it.status !in setOf("needs_clarification", "invalid_filter") }) {
                         val failure = failures.first { it.status !in setOf("needs_clarification", "invalid_filter") }
@@ -421,9 +406,7 @@ class AssistantRuntime(
                     (!budgetComparison && COMPARISON_REQUEST.containsMatchIn(question)))) {
                     return AssistantResult("needs_clarification", "这次没查到两段时间的结果，暂时比不了。")
                 }
-                val text = events.lastOrNull()?.content?.takeIf { content ->
-                    content.role == "model" && content.parts.none { it.functionCall != null || it.functionResponse != null }
-                }?.parts?.mapNotNull { it.text }?.joinToString("").orEmpty().trim()
+                val text = outcome.text.trim()
                 val explanation = redaction.restore(CARD_MARKER.replace(text, "")).trim()
                 if (localAnswer.isNotBlank()) {
                     if (suppressCards) {
@@ -476,9 +459,6 @@ class AssistantRuntime(
                     return AssistantResult("needs_clarification", "这次没查到结果。你想看哪段时间、哪一类账单？")
                 }
                 AssistantResult("ok", CAPABILITY_ANSWER)
-            } finally {
-                runner.close()
-            }
         } finally {
             redaction.close()
         }

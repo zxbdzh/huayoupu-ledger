@@ -83,9 +83,12 @@ class AssistantRedactionTest {
                 JSONObject().put("id", "call_1").put("type", "function")
                     .put("function", JSONObject().put("name", "ledger_summary").put("arguments", unknownKey))
             ))))
-        var rejected = false
-        try { redaction.protect(bad) } catch (_: IllegalArgumentException) { rejected = true }
-        assertTrue(rejected)
+        // 未知字段可能夹带私密内容：回放时直接丢弃，既不写回模型请求也不中断整轮。
+        val projectedBad = redaction.protect(bad).getJSONArray("messages")
+        val replayArgs = projectedBad.getJSONObject(1).getJSONArray("tool_calls")
+            .getJSONObject(0).getJSONObject("function").getString("arguments")
+        assertFalse(replayArgs.contains("unknown_filter"))
+        assertFalse(replayArgs.contains(name))
 
         val assistant = JSONObject().put("role", "assistant").put("content", "").put("tool_calls", JSONArray().put(
             JSONObject().put("id", "call_same").put("type", "function")

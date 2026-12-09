@@ -133,7 +133,7 @@ class AssistantRedaction : AutoCloseable {
                     val function = call.getJSONObject("function")
                     val fields = toolFields[function.getString("name")] ?: error("未知的只读工具")
                     val args = JSONObject(function.getString("arguments"))
-                    require(args.keys().asSequence().all { it in fields }) { "工具参数包含未知字段" }
+                    // 未知字段（模型误传或夹带的私密内容）不参与回放，下面的循环只写入声明过的字段。
                     val safe = JSONObject()
                     for ((key, type) in fields) {
                         when (val value = args.opt(key)) {

@@ -109,7 +109,10 @@ class LedgerTool(
 
     override fun declaration(): FunctionDeclaration = declaration
 
-    override suspend fun execute(ctx: ToolContext, args: Map<String, Any?>): Any {
+    /** ADK 入口只做转发；执行逻辑与框架无关，自研 loop 可直接调用 [run]。 */
+    override suspend fun execute(ctx: ToolContext, args: Map<String, Any?>): Any = run(args)
+
+    suspend fun run(args: Map<String, Any?>): Any {
         val localArgs = JSONObject(args)
         val result = service.execute(declaration.name, localArgs, previous, selection)
         // 越界的重试不能生成本地卡片，也不能把更宽范围的统计交给模型。

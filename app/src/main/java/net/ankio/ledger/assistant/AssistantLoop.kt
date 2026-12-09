@@ -48,11 +48,17 @@ internal class AssistantLoop(
                     val feedback = completionFeedback()
                     if (feedback != null) {
                         feedbackSent = true
-                        messages.put(JSONObject().put("role", "system").put("content", feedback))
+                        val first = messages.getJSONObject(0)
+                        first.put("content", first.getString("content") + "\n" + feedback)
                         continue
                     }
                 }
                 return LoopOutcome(content, null)
+            }
+            val declared = declarations.map { it.name }.toSet()
+            if ((0 until calls.length()).any { calls.getJSONObject(it).optJSONObject("function")?.optString("name") !in declared }) {
+                // 模型试图调用未声明工具时，整条响应按写入拒绝处理，不把非法调用带进后续请求。
+                return LoopOutcome("未执行任何修改。", null)
             }
             messages.put(JSONObject().put("role", "assistant").put("content", content).put("tool_calls", calls))
             for (i in 0 until calls.length()) {

@@ -89,7 +89,7 @@
 
 /* 对话区：助手回复不套气泡，直接用文本和卡片。 */
 /* 只有这里滚动：flex:1 撑满剩余高度，min-height:0 是让它在 flex 列里真正可滚的关键。 */
-.asst-log{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:18px;padding:2px 0 8px}
+.asst-log{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:22px;padding:4px 0 10px}
 /* 空态居中，建议问句做成浅底 chip，和对话里的会话条同一语言。 */
 .asst-empty{display:flex;flex-direction:column;gap:9px;margin:auto 0;align-items:center;padding:12px 0}
 .asst-empty p{margin:0 0 5px;font-size:13px;color:#9aa1ab}
@@ -102,9 +102,9 @@
 @keyframes asst-turn-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .asst-turn.is-new{animation:asst-turn-in .2s ease-out both}
 @media(prefers-reduced-motion:reduce){.asst-turn.is-new{animation:none}}
-.asst-question{align-self:flex-end;max-width:82%;padding:9px 13px;border-radius:12px 12px 3px 12px;
-  background:#eceef1;color:#15181d;font-size:14px;line-height:1.55}
-.asst-answer{display:flex;flex-direction:column;gap:9px;align-self:flex-start;width:100%}
+.asst-question{align-self:flex-end;max-width:82%;padding:10px 14px;border-radius:14px 14px 4px 14px;
+  background:#e3f1eb;color:#143b2f;font-size:14px;line-height:1.6}
+.asst-answer{display:flex;flex-direction:column;gap:11px;align-self:flex-start;width:100%}
 .asst-note{margin:0;font-size:14.5px;color:#3f4650;line-height:1.75}
 .asst-note.is-error{color:#a34a3a}
 /* 诊断码只给排查用，压到最小号灰色，不干扰主提示。 */
@@ -251,14 +251,14 @@
 
 /* 工具轨迹：让回答的过程可见，但不展示参数与结果内容。 */
 .asst-trace{margin-top:10px;font-size:12px;color:#8a94a6}
-.asst-trace summary{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(255,255,255,.05);cursor:pointer;list-style:none;color:#aab4c4}
+.asst-trace summary{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;background:#f2f4f6;cursor:pointer;list-style:none;color:#5b6472}
 .asst-trace summary::-webkit-details-marker{display:none}
 .asst-trace summary::after{content:'';width:6px;height:6px;margin-left:2px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);transition:transform .2s}
 .asst-trace[open] summary::after{transform:rotate(-135deg)}
-.asst-trace ul{list-style:none;margin:8px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,255,255,.04);display:grid;gap:7px}
+.asst-trace ul{list-style:none;margin:8px 0 0;padding:10px 12px;border-radius:12px;background:#f6f7f9;display:grid;gap:7px}
 .asst-trace li{display:flex;align-items:center;gap:8px}
-.asst-trace-name{color:#cfd6e2;min-width:40px}
-.asst-trace-status{font-size:11px;padding:1px 7px;border-radius:6px;background:rgba(255,255,255,.06);color:#9aa6b8}
+.asst-trace-name{color:#15181d;min-width:40px}
+.asst-trace-status{font-size:11px;padding:1px 7px;border-radius:6px;background:#eceef1;color:#5b6472}
 .asst-trace-status.is-invalid_filter,.asst-trace-status.is-unsupported{color:#f0a0a0}
 .asst-trace-status.is-no_match{color:#d8b26a}
-.asst-trace time{margin-left:auto;font-variant-numeric:tabular-nums;color:#7c8698}
+.asst-trace time{margin-left:auto;font-variant-numeric:tabular-nums;color:#9aa1ab}

@@ -686,7 +686,7 @@ html[data-theme="dark"] .asst-badge{font-size:10.5px;color:#e4f6f2}
 html[data-theme="dark"] .asst-empty p{margin:0 0 5px;font-size:13px;color:#bcc1c7}
 html[data-theme="dark"] .asst-empty button{padding:9px 17px;border-radius:18px;background:#1a1b1c;color:#ebedef;font-size:13.5px;text-align:center}
 html[data-theme="dark"] .asst-empty button:active{background:#202122}
-html[data-theme="dark"] .asst-question{align-self:flex-end;max-width:82%;padding:9px 13px;border-radius:12px 12px 3px 12px;background:#202122;color:#eaecf0;font-size:14px;line-height:1.55}
+html[data-theme="dark"] .asst-question{align-self:flex-end;max-width:82%;padding:10px 14px;border-radius:14px 14px 4px 14px;background:#17362d;color:#d7efe7;font-size:14px;line-height:1.6}
 html[data-theme="dark"] .asst-note{margin:0;font-size:14.5px;color:#ebedef;line-height:1.75}
 html[data-theme="dark"] .asst-note.is-error{color:#eac9c3}
 html[data-theme="dark"] .asst-diag{margin:-4px 0 0;font-size:11px;color:#bcc0c8;letter-spacing:.2px}
@@ -959,3 +959,9 @@ html[data-theme="dark"] #account-bank,
 html[data-theme="dark"] #account-type{color-scheme:dark}
 /* 原生单选框默认跟随系统蓝，和品牌绿不搭；统一成品牌绿，和导出账单的选择器一致。 */
 html[data-theme="dark"] input[type="radio"]{accent-color:#2fa98c}
+
+html[data-theme="dark"] .asst-trace summary{background:rgba(255,255,255,.06);color:#aab4c4}
+html[data-theme="dark"] .asst-trace ul{background:rgba(255,255,255,.04)}
+html[data-theme="dark"] .asst-trace-name{color:#cfd6e2}
+html[data-theme="dark"] .asst-trace-status{background:rgba(255,255,255,.06);color:#9aa6b8}
+html[data-theme="dark"] .asst-trace time{color:#7c8698}

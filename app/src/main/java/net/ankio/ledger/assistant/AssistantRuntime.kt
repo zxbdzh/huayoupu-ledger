@@ -105,6 +105,8 @@ class AssistantRuntime(
             var comparisonCard: JSONObject? = null
             var answerCarry: JSONObject? = null
             var answeredBudget = false
+            // 预算结论要给多目标回答复用：逐月结果优先时也不能把预算缺口丢掉。
+            var budgetText: String? = null
             var unsupportedTool = false
             var pendingChoice: JSONObject? = null
             var needsUserChoice = false
@@ -120,7 +122,8 @@ class AssistantRuntime(
             val monthlyRange = monthStart?.destructured?.let { (year, month) ->
                 queryService.monthToDate(year.toIntOrNull(), month.toInt())
                     ?: return AssistantResult("invalid_filter", "起始月份不正确或晚于今天，请核对年份和月份。")
-            }
+            // 没有「X月起到现在」时仍支持「这半年」「最近三个月」这类时长说法，否则逐月目标会丢给模型自由发挥。
+            } ?: if (asksByMonth && !COMPARISON_REQUEST.containsMatchIn(intent)) monthlySpanRange(intent) else null
             val clearAccount = ALL_ACCOUNTS.matches(intent.trimEnd('。', '？', '?', '！', '!'))
             val followUp = clearAccount || isFollowUp(question)
             // 自带新主题或自带时间与统计谓词的完整问句都按新查询处理，旧分类、商户和金额门槛一律不带。
@@ -235,7 +238,10 @@ class AssistantRuntime(
                                 localAnswer = ledgerListAnswer(card)
                                 detailAnswer = localAnswer
                             }
-                            "ledger_budget" -> if (comparisonCard == null) localAnswer = budgetAnswer(card)
+                            "ledger_budget" -> if (comparisonCard == null) {
+                                localAnswer = budgetAnswer(card)
+                                budgetText = localAnswer
+                            }
                             "ledger_compare" -> {
                                 comparisonCard = card
                                 localAnswer = if (metric in setOf("none", "balance")) {
@@ -400,11 +406,13 @@ class AssistantRuntime(
                     onCard(trend)
                     val carry = trend.getJSONObject("detail").getJSONObject("carry")
                     onCarry(JSONObject(carry.toString()).put("metric", metric))
-                    // 逐月数据与预算等不支持的范围一起回答，不能只报其中一项。
+                    // 逐月数据与预算结论一起回答，不能只报其中一项。
                     val asksBudget = "预算" in question || "限额" in question
-                    val gap = failures.firstOrNull { it.status == "unsupported" && asksBudget }?.message
-                        // 模型没查预算时也要说明缺口，不能让逐月金额看起来像完成了整个问题。
-                        ?: if (asksBudget && !answeredBudget) "这次没有查到可核实的预算限额，暂不能做预算对比。" else null
+                    val gap = if (!asksBudget) null else
+                        failures.firstOrNull { it.status == "unsupported" }?.message
+                            // 预算已查过就沿用本机结论（含「尚未设置限额」）；没查才提示缺口。
+                            ?: budgetText
+                            ?: "这次没有查到可核实的预算限额，暂不能做预算对比。"
                     return AssistantResult("ok", monthlyAnswer(trend, metric, monthlyRange.second) +
                         if (gap != null) "\n$gap。" else "")
                 }
@@ -477,6 +485,36 @@ class AssistantRuntime(
     }
 
     private data class QueryFailure(val status: String, val message: String, val scope: JSONObject? = null)
+
+    /** 「这半年」「最近三个月」「今年」这类没有起始月份的逐月说法；返回月初到今天，识别不了就返回 null。 */
+    private fun monthlySpanRange(question: String): Pair<LocalDate, LocalDate>? {
+        val end = queryService.currentDate()
+        val months = when {
+            Regex("(?:这|近|最近|过去)\\s*半\\s*年").containsMatchIn(question) -> 6
+            Regex("今\\s*年|本年度").containsMatchIn(question) -> end.monthValue
+            else -> Regex("(?:这|近|最近|过去)\\s*(\\d{1,2}|[一二三四五六七八九十]{1,3})\\s*个?\\s*月")
+                .find(question)?.groupValues?.get(1)?.let(::chineseNumber)
+        } ?: return null
+        if (months !in 1..36) return null
+        return end.minusMonths((months - 1).toLong()).withDayOfMonth(1) to end
+    }
+
+    /** 只覆盖逐月说法里常见的 1 到 36，其余保持原行为。 */
+    private fun chineseNumber(text: String): Int? = text.toIntOrNull() ?: run {
+        val digits = mapOf('一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5,
+            '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        when {
+            text == "十" -> 10
+            text.startsWith("十") -> 10 + (digits[text.getOrNull(1)] ?: return null)
+            text.endsWith("十") -> (digits[text.first()] ?: return null) * 10
+            '十' in text -> {
+                val parts = text.split('十')
+                (digits[parts[0].firstOrNull()] ?: 1) * 10 + (digits[parts.getOrNull(1)?.firstOrNull()] ?: 0)
+            }
+            text.length == 1 -> digits[text[0]]
+            else -> null
+        }
+    }
 
     private fun naturalRecoveryRange(question: String): Pair<LocalDate, LocalDate>? {
         val (word, period) = RECOVERY_PERIODS.entries.firstOrNull { question.startsWith(it.key) } ?: return null

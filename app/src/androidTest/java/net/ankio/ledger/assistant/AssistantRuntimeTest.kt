@@ -409,6 +409,33 @@ class AssistantRuntimeTest {
         assertTrue("请求次数=${transport.requests.size}", transport.requests.size >= 4)
     }
 
+    /** 「这半年每月」没有起始月份，也要按 6 个月逐月统计，不能退化成总额。 */
+    @Test
+    fun halfYearMonthlyRequestUsesFullSixMonthRange() = withStore { store ->
+        store.merge(listOf(
+            row("2026-07-12", 3000, "合成七月"),
+            row("2026-08-12", 5000, "合成八月"),
+            row("2026-10-15", 8000, "合成十月"),
+            row("2026-12-02", 2000, "合成十二月"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month","category":"餐饮","direction":"expense","groupBy":"month"}"""),
+            FakeTransport.text("每月餐饮如下\n[[cards:trend]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这半年每月餐饮花多少",
+                onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        val trend = cards.first { it.getString("kind") == "trend" }
+        assertEquals(6, trend.getJSONArray("series").length())
+        // 模型只传了 this_month，应用按「这半年」把范围修正为 7 月 1 日至今。
+        assertEquals("2026-07-01", trend.getString("from"))
+    }
+
     /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */
     @Test
     fun keywordEstimateNeedsAppConfirmationBeforeAnyAmountLeavesThePhone() = withStore { store ->

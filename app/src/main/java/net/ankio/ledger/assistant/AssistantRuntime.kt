@@ -20,6 +20,8 @@ data class AssistantResult(
     val error: String = "",
     /** 诊断码：异常简单类名，仅失败时展示，方便远程定位问题。 */
     val detail: String = "",
+    /** 本轮实际调用过的工具轨迹（名称、耗时、状态），只用于界面展示。 */
+    val tools: org.json.JSONArray = org.json.JSONArray(),
 )
 
 /**
@@ -48,6 +50,8 @@ class AssistantRuntime(
         onChoice: (JSONObject) -> Unit = {},
         answerStyle: () -> String = { "" },
         onMerchantGroups: (List<String>, JSONObject) -> Unit = { _, _ -> },
+        /** 本轮工具轨迹，仅供界面展示，不含参数与结果内容。 */
+        onTrace: (org.json.JSONArray) -> Unit = {},
     ): AssistantResult {
         val intent = question.trim()
         // 文字处理不授权查账，先于历史继承处理；回复也明确说明本次没有查询。
@@ -345,6 +349,7 @@ class AssistantRuntime(
                 else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
                 else ""
             val outcome = withTimeout(TIMEOUT_MS) { loop.run(system, prompt) }
+            onTrace(outcome.tools)
                 if (unsupportedTool || outcome.unsupportedTool) return writeRefusal()
                 val error = outcome.error
                 if (needsUserChoice && pendingChoice != null) {

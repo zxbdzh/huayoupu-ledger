@@ -248,3 +248,17 @@
 .asst-composer .primary:disabled{background:#c9d2cf;color:#fff}
 .asst-composer button:not(.primary){flex:0 0 auto;padding:13px 18px;border-radius:23px;border:1px solid #e6e8eb;
   background:#fff;color:#a34a3a;font-weight:600}
+
+/* 工具轨迹：让回答的过程可见，但不展示参数与结果内容。 */
+.asst-trace{margin-top:10px;font-size:12px;color:#8a94a6}
+.asst-trace summary{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(255,255,255,.05);cursor:pointer;list-style:none;color:#aab4c4}
+.asst-trace summary::-webkit-details-marker{display:none}
+.asst-trace summary::after{content:'';width:6px;height:6px;margin-left:2px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);transition:transform .2s}
+.asst-trace[open] summary::after{transform:rotate(-135deg)}
+.asst-trace ul{list-style:none;margin:8px 0 0;padding:10px 12px;border-radius:12px;background:rgba(255,255,255,.04);display:grid;gap:7px}
+.asst-trace li{display:flex;align-items:center;gap:8px}
+.asst-trace-name{color:#cfd6e2;min-width:40px}
+.asst-trace-status{font-size:11px;padding:1px 7px;border-radius:6px;background:rgba(255,255,255,.06);color:#9aa6b8}
+.asst-trace-status.is-invalid_filter,.asst-trace-status.is-unsupported{color:#f0a0a0}
+.asst-trace-status.is-no_match{color:#d8b26a}
+.asst-trace time{margin-left:auto;font-variant-numeric:tabular-nums;color:#7c8698}

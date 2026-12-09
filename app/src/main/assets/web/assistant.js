@@ -226,6 +226,27 @@ const AssistantScreen = (() => {
     if (log) log.scrollTop = log.scrollHeight;
   }
 
+  // 工具名与状态只用于本机展示；参数和结果内容不会出现在这里。
+  const TOOL_LABELS = {ledger_summary:'汇总', ledger_breakdown:'排行', ledger_compare:'对比',
+    ledger_trend:'逐月', ledger_list:'明细', ledger_budget:'预算'};
+  const TOOL_STATUS = {ok:'完成', no_match:'无匹配', invalid_filter:'条件无效',
+    unsupported:'不支持', needs_clarification:'待确认', unavailable:'不可用'};
+  function renderTrace(tools) {
+    if (!Array.isArray(tools) || !tools.length) return '';
+    const total = tools.reduce((sum, tool) => sum + (Number(tool.ms) || 0), 0);
+    const rows = tools.map((tool) => {
+      const name = TOOL_LABELS[tool.name] || tool.name || '查询';
+      const status = TOOL_STATUS[tool.status] || tool.status || '';
+      const ms = Number(tool.ms) || 0;
+      const label = ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+      return `<li><span class="asst-trace-name">${escapeHtml(name)}</span>` +
+        `<span class="asst-trace-status is-${escapeHtml(tool.status || '')}">${escapeHtml(status)}</span>` +
+        `<time>${label}</time></li>`;
+    }).join('');
+    const totalLabel = total >= 1000 ? `${(total / 1000).toFixed(1)} 秒` : `${total} 毫秒`;
+    return `<details class="asst-trace"><summary>用 ${tools.length} 个工具 · ${totalLabel}</summary><ul>${rows}</ul></details>`;
+  }
+
   function renderTurn(turn, isNew, key) {
     const state = turn.state || 'completed';
     const status = turn.status || '';
@@ -259,6 +280,7 @@ const AssistantScreen = (() => {
         ${notes.map((note) => `<p class="asst-note${note.error ? ' is-error' : ''}">${escapeHtml(note.text)}</p>`).join('')}
         ${turn.explanation ? `<div class="asst-note asst-md${state === 'running' ? ' is-streaming' : ''}">${renderMarkdown(turn.explanation)}</div>` : ''}
         ${state === 'failed' && turn.errorDetail ? `<p class="asst-diag">诊断码：${escapeHtml(turn.errorDetail)}</p>` : ''}
+        ${renderTrace(turn.tools)}
         ${choices}
         ${reports.map(renderReport).join('')}
         ${stats.length ? `<div class="asst-stats">

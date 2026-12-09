@@ -108,6 +108,7 @@ class AssistantController(private val app: LedgerApp) {
         val previous = lastCarry(session)
         val history = history(session)
         val collected = JSONArray()
+        val trace = JSONArray()
         // 本轮用于作答的查询条件独立于展示，未选卡也能继续追问。
         var carry: JSONObject? = null
         var choice: JSONObject? = null
@@ -127,6 +128,7 @@ class AssistantController(private val app: LedgerApp) {
                     selection = currentSelection,
                     answerStyle = { memory.profile().let { if (it.active) it.style else "" } },
                     onMerchantGroups = { groups, detail -> merchantGroups = groups; merchantDetail = detail },
+                    onTrace = { source -> for (i in 0 until source.length()) trace.put(source.getJSONObject(i)) },
                     onCard = { collected.put(it) },
                     onCarry = { latest -> carry = latest },
                     onChoice = { latest ->
@@ -167,6 +169,7 @@ class AssistantController(private val app: LedgerApp) {
                     .put("state", state)
                     .put("status", result.status)
                     .put("cards", collected)
+                    .put("tools", trace)
                     .put("carry", carry ?: JSONObject.NULL)
                     .put("choice", choice ?: JSONObject.NULL)
                     .put("explanation", result.explanation)

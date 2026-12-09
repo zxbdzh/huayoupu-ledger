@@ -6,7 +6,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 一轮模型运行的收尾结果；文本与错误互斥。 */
-internal class LoopOutcome(val text: String, val error: String?, val unsupportedTool: Boolean = false)
+internal class LoopOutcome(
+    val text: String,
+    val error: String?,
+    val unsupportedTool: Boolean = false,
+    val tools: JSONArray = JSONArray(),
+)
 
 /** 与具体 agent 框架无关的工具入口，执行逻辑由调用方注入。 */
 internal class LoopTool(val name: String, private val block: suspend (Map<String, Any?>) -> Any) {
@@ -42,12 +47,13 @@ internal class AssistantLoop(
             .put(JSONObject().put("role", "user").put("content", prompt))
         var rounds = 0
         var feedbackSent = false
+        val trace = JSONArray()
         while (rounds < maxRounds) {
             rounds++
             // 用户撤销后不能再发下一轮请求；阻塞中的传输返回后在这里立刻退出。
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val reply = call(messages)
-            if (reply.error) return LoopOutcome("", "模型服务返回错误")
+            if (reply.error) return LoopOutcome("", "模型服务返回错误", tools = trace)
             val content = reply.text
             val calls = reply.calls
             // 没有工具调用就是最终回答；缺证据时只补问一次，工具仍由模型自己选。
@@ -61,12 +67,12 @@ internal class AssistantLoop(
                         continue
                     }
                 }
-                return LoopOutcome(content, null)
+                return LoopOutcome(content, null, tools = trace)
             }
             // 模型试图调用未声明工具时，整条响应按写入拒绝处理，不把非法调用带进后续请求。
             val declared = declarations.map { it.name }.toSet()
             if ((0 until calls.length()).any { calls.getJSONObject(it).optJSONObject("function")?.optString("name") !in declared }) {
-                return LoopOutcome("未执行任何修改。", null, unsupportedTool = true)
+                return LoopOutcome("未执行任何修改。", null, unsupportedTool = true, tools = trace)
             }
             messages.put(JSONObject().put("role", "assistant").put("content", content).put("tool_calls", calls))
             for (i in 0 until calls.length()) {
@@ -76,10 +82,15 @@ internal class AssistantLoop(
                 val args = runCatching { JSONObject(function.optString("arguments")) }.getOrDefault(JSONObject())
                 val tool = tools.firstOrNull { it.name == name }
                 // 工具内部已做越界校验与投影；任何异常都按不可用回给模型，不中断整轮。
+                val started = System.currentTimeMillis()
                 val outcome = tool?.let {
                     runCatching { it.invoke(args.keys().asSequence().associateWith { key -> args.get(key) }) }.getOrNull()
                 }
                 val payload = outcome as? Map<*, *> ?: mapOf("status" to "unsupported")
+                // 只记录工具名、耗时与状态，参数和结果内容一律不出手机。
+                trace.put(JSONObject().put("name", name)
+                    .put("ms", System.currentTimeMillis() - started)
+                    .put("status", payload["status"] as? String ?: "unavailable"))
                 // 与 ADK 路径一致：工具响应回放前再投影一次，明细与额外字段不会随历史出站。
                 val replay = AssistantOutbound.toolPayload(
                     name, payload["status"] as? String,
@@ -94,7 +105,7 @@ internal class AssistantLoop(
                 )
             }
         }
-        return LoopOutcome("", "查询步骤太多，换个更具体的问法试试")
+        return LoopOutcome("", "查询步骤太多，换个更具体的问法试试", tools = trace)
     }
 
     /** 优先走流式；服务不支持流式时回退一次非流式请求，与原有行为一致。 */

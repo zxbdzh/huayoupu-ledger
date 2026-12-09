@@ -728,6 +728,53 @@ const AssistantScreen = (() => {
     }, 4000);
   }
 
+  /** 命令面板里的「设置」复用顶部按钮的展开逻辑。 */
+  function toggleSetup() {
+    readSnapshot();
+    setupRequested = !setupRequested;
+    drawComposer();
+    drawSetup();
+  }
+
+  /** 输入框里的 / 命令；只做本地动作，不发给模型。 */
+  const COMMANDS = [
+    { key: '/新', label: '新会话', hint: '清空当前对话重新开始', run: () => newSession() },
+    { key: '/历史', label: '对话列表', hint: '切换、重命名或删除会话', run: () => openHistory() },
+    { key: '/设置', label: '助手设置', hint: '模型、授权与本机偏好', run: () => toggleSetup() },
+  ];
+
+  function drawCommands() {
+    const box = el('asst-commands');
+    const input = el('asst-question');
+    if (!box || !input) return;
+    const text = input.value.trim();
+    const show = text.startsWith('/') && !busy;
+    box.hidden = !show;
+    if (!show) return;
+    const list = COMMANDS.filter((item) => item.key.startsWith(text));
+    box.innerHTML = list.length
+      ? list.map((item, index) => `<button type="button" data-cmd="${index}">` +
+          `<b>${item.key}</b><span>${item.label}</span><em>${item.hint}</em></button>`).join('')
+      : '<p class="asst-commands-empty">没有这个命令</p>';
+    box.querySelectorAll('button').forEach((button) => {
+      button.onclick = () => {
+        const item = list[Number(button.dataset.cmd)];
+        el('asst-question').value = '';
+        box.hidden = true;
+        item.run();
+      };
+    });
+  }
+
+  function runCommand(text) {
+    const item = COMMANDS.find((command) => command.key === text) ||
+      COMMANDS.find((command) => command.key.startsWith(text));
+    if (!item) { notify('没有这个命令'); return; }
+    el('asst-question').value = '';
+    el('asst-commands').hidden = true;
+    item.run();
+  }
+
   function send(question) {
     const text = (question ?? el('asst-question').value).trim();
     if (!text) return;
@@ -882,9 +929,13 @@ const AssistantScreen = (() => {
     el('asst-history').addEventListener('click', (event) => {
       if (event.target === event.currentTarget) closeHistory();
     });
+    el('asst-question').addEventListener('input', drawCommands);
     el('asst-question').addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
+        const text = el('asst-question').value.trim();
+        // 斜杠开头只执行本地命令，不能当成查账问题发给模型。
+        if (text.startsWith('/')) { runCommand(text); return; }
         send();
       }
     });

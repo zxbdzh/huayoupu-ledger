@@ -5,7 +5,7 @@
 
 /* 必须带 .mobile-active，否则会覆盖 app.css 的 .screen{display:none}，导致本页始终显示。 */
 /* 整页固定高度、只有对话区滚动，输入栏才能像聊天软件一样钉在屏幕底部。 */
-.screen-assistant.mobile-active{display:flex;flex-direction:column;gap:12px;height:100%;overflow:hidden;
+.screen-assistant.mobile-active{position:relative;display:flex;flex-direction:column;gap:12px;height:100%;overflow:hidden;
   background:#fff;padding:14px 16px max(10px,env(safe-area-inset-bottom))}
 /* 设置面板展开时没有对话可钉，退回整页滚动，避免配置项被裁掉。 */
 .screen-assistant.mobile-active.setup-open{height:auto;min-height:100%;overflow-y:auto}
@@ -262,3 +262,14 @@
 .asst-trace-status.is-invalid_filter,.asst-trace-status.is-unsupported{color:#f0a0a0}
 .asst-trace-status.is-no_match{color:#d8b26a}
 .asst-trace time{margin-left:auto;font-variant-numeric:tabular-nums;color:#9aa1ab}
+
+/* 斜杠命令：浮在输入框上方，只触发本机动作。 */
+.asst-commands{position:absolute;left:16px;right:16px;bottom:74px;z-index:5;display:flex;flex-direction:column;gap:2px;
+  padding:6px;border-radius:14px;background:#fff;border:1px solid #e6e8eb;box-shadow:0 10px 28px #15181d1f}
+.asst-commands[hidden]{display:none}
+.asst-commands button{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border:0;border-radius:10px;
+  background:none;text-align:left;font-size:14px;color:#15181d}
+.asst-commands button:active{background:#f2f4f6}
+.asst-commands b{color:#16866c;font-variant-numeric:tabular-nums}
+.asst-commands em{margin-left:auto;font-style:normal;font-size:11.5px;color:#9aa1ab}
+.asst-commands-empty{margin:0;padding:10px 12px;font-size:13px;color:#9aa1ab}

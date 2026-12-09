@@ -52,6 +52,8 @@ class AssistantRuntime(
         onMerchantGroups: (List<String>, JSONObject) -> Unit = { _, _ -> },
         /** 本轮工具轨迹，仅供界面展示，不含参数与结果内容。 */
         onTrace: (org.json.JSONArray) -> Unit = {},
+        /** 流式增量正文，仅用于界面边生成边显示。 */
+        onDelta: (String) -> Unit = {},
     ): AssistantResult {
         val intent = question.trim()
         // 文字处理不授权查账，先于历史继承处理；回复也明确说明本次没有查询。
@@ -326,6 +328,7 @@ class AssistantRuntime(
                 "\n本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。"
             val loop = AssistantLoop(
                 transport, baseUrl, apiKey, model, tools, declarations, redaction, MAX_LLM_CALLS, metric,
+                onDelta = onDelta,
                 completionFeedback = {
                     // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
                     val goals = buildList {

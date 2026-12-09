@@ -37,6 +37,8 @@ internal class AssistantLoop(
     private val requiredMetric: String,
     /** 模型准备收尾但缺证据时返回一句补充要求；只补问一次。 */
     private val completionFeedback: () -> String? = { null },
+    /** 流式增量回调：每段正文到达时通知调用方，用于界面边生成边显示。 */
+    private val onDelta: (String) -> Unit = {},
 ) {
     // baseUrl 是 /v1 前缀，真正的接口地址要补 /chat/completions，否则服务返回 404。
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
@@ -123,7 +125,10 @@ internal class AssistantLoop(
                 }
                 val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: return@collect
                 received = true
-                delta.optString("content").takeIf { it.isNotEmpty() }?.let { text.append(it) }
+                delta.optString("content").takeIf { it.isNotEmpty() }?.let {
+                    text.append(it)
+                    onDelta(text.toString())
+                }
                 val partial = delta.optJSONArray("tool_calls") ?: return@collect
                 for (i in 0 until partial.length()) {
                     val piece = partial.getJSONObject(i)

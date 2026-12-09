@@ -117,6 +117,8 @@ class AssistantController(private val app: LedgerApp) {
         runningSession = sessionId
         job = app.scope.launch {
             val runningJob = coroutineContext[Job]
+            // 增量正文按 120ms 节流写回合，页面 300ms 轮询即可看到逐段生成。
+            var lastStreamAt = 0L
             val result = try {
                 AssistantRuntime(query, transport, categories()).run(
                     baseUrl = service.baseUrl,
@@ -129,6 +131,13 @@ class AssistantController(private val app: LedgerApp) {
                     answerStyle = { memory.profile().let { if (it.active) it.style else "" } },
                     onMerchantGroups = { groups, detail -> merchantGroups = groups; merchantDetail = detail },
                     onTrace = { source -> for (i in 0 until source.length()) trace.put(source.getJSONObject(i)) },
+                    onDelta = { text ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastStreamAt >= 120) {
+                            lastStreamAt = now
+                            sessions.streamTurn(sessionId, index, text)
+                        }
+                    },
                     onCard = { collected.put(it) },
                     onCarry = { latest -> carry = latest },
                     onChoice = { latest ->

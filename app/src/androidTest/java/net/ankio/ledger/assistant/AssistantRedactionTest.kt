@@ -168,4 +168,13 @@ class AssistantRedactionTest {
         assertEquals("[未识别的遮盖内容]", redaction.restore("[[private_previous_generation_0]]"))
         assertNull(redaction.restoreArguments(mapOf("account" to "[[private_fake_1]]")))
     }
+    /** 只读查询只在服务端 5xx 与连接中断时重试；认证、限流和协议错误不重试。 */
+    @Test
+    fun retryOnlyCoversServerAndConnectionFailures() {
+        assertTrue(retryableFailure(AssistantHttpException(502)))
+        assertTrue(retryableFailure(java.net.SocketTimeoutException("timeout")))
+        assertFalse(retryableFailure(AssistantHttpException(401)))
+        assertFalse(retryableFailure(AssistantHttpException(429)))
+        assertFalse(retryableFailure(AssistantProtocolException("bad")))
+    }
 }

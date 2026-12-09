@@ -8,6 +8,7 @@ import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.Schema
 import com.google.adk.kt.types.Type
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -404,9 +405,32 @@ interface AssistantTransport {
     fun stream(url: String, apiKey: String, body: JSONObject): Flow<JSONObject> = emptyFlow()
 }
 
-/** 零依赖 HTTP 实现；超时同时覆盖连接与读取，取消时中断协程。 */
+/** 只读查询可以安全重试一次；认证和限流重试只会加重问题，协议错误重试也没意义。 */
+internal fun retryableFailure(error: Throwable): Boolean = when (error) {
+    is AssistantHttpException -> error.code in 500..599
+    is java.io.IOException -> true
+    else -> false
+}
+
+/** 零依赖 HTTP 实现；超时同时限制连接与读取，取消时中断协程。 */
 class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTransport {
+    private companion object {
+        // 只重试一次，间隔半秒；避免把上游抖动放大成请求风暴。
+        const val RETRY_DELAY_MS = 500L
+    }
+
     override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        try {
+            completeOnce(url, apiKey, body)
+        } catch (error: Throwable) {
+            // 上游 5xx 或连接中断时重试一次；查询只读，重复请求不会改变账本。
+            if (!retryableFailure(error)) throw error
+            delay(RETRY_DELAY_MS)
+            completeOnce(url, apiKey, body)
+        }
+    }
+
+    private suspend fun completeOnce(url: String, apiKey: String, body: JSONObject): JSONObject {
         val parsed = URL(url)
         require(parsed.protocol == "http" || parsed.protocol == "https") { "仅支持 HTTP 或 HTTPS 地址" }
         val connection = (parsed.openConnection() as HttpURLConnection).apply {
@@ -419,7 +443,7 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
             // 部分中转/CDN 会强制压缩，未解压的响应无法解析，这里明确要求原样传输。
             setRequestProperty("Accept-Encoding", "identity")
         }
-        try {
+        return try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             coroutineContext.ensureActive()
             val code = connection.responseCode
@@ -435,6 +459,22 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
 
     /** 逐行解析 SSE（`data: {...}`）；服务不支持流式时返回空流，由模型层回落。 */
     override fun stream(url: String, apiKey: String, body: JSONObject): Flow<JSONObject> = flow {
+        var emitted = false
+        var attempt = 0
+        while (true) {
+            try {
+                streamOnce(url, apiKey, body) { emitted = true }.collect { emit(it) }
+                return@flow
+            } catch (error: Throwable) {
+                // 已经吐出分片就不能重连，否则会把半段回答重复拼一遍。
+                if (emitted || attempt >= 1 || !retryableFailure(error)) throw error
+                attempt++
+                delay(RETRY_DELAY_MS)
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun streamOnce(url: String, apiKey: String, body: JSONObject, onEmit: () -> Unit): Flow<JSONObject> = flow {
         val parsed = URL(url)
         require(parsed.protocol == "http" || parsed.protocol == "https") { "仅支持 HTTP 或 HTTPS 地址" }
         val connection = (parsed.openConnection() as HttpURLConnection).apply {
@@ -459,7 +499,10 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
                     if (data == "[DONE]") break
                     if (data.isEmpty()) continue
                     // 心跳或非 JSON 的行直接跳过，避免一行坏数据中断整段回复。
-                    runCatching { JSONObject(data) }.getOrNull()?.let { emit(it) }
+                    runCatching { JSONObject(data) }.getOrNull()?.let {
+                        onEmit()
+                        emit(it)
+                    }
                 }
             }
         } finally {

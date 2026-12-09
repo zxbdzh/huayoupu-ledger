@@ -148,7 +148,7 @@ object AssistantTools {
     private val months = integer("最近月数（含本月），用于「近半年」这类说法，1 到 36")
     private val exclude = array("排除词：在商户、分类或备注中出现即排除。例如「不算退款」传 退款，「除了交通」传 交通")
     private val direction = Schema(type = Type.STRING, description = "收支方向：expense 或 income，省略表示两者", enum = listOf("expense", "income"))
-    private val category = string("分类名称，可传一级分类（自动包含子类）或完整的“一级/二级”")
+    private val category = string("分类名称，必须是一级分类或完整的「一级/二级」；「外卖」「夜宵」这类账本没有对应分类的口语词不要放这里，改用 keyword")
     private val merchant = string("商户名称，必须是账本中真实存在的名称")
     private val account = string("账户名称")
     private val amountMin = integer("金额下限，单位分")
@@ -163,7 +163,7 @@ object AssistantTools {
             "period" to period, "from" to from, "through" to through,
             "days" to days, "months" to months,
             "direction" to direction, "category" to category, "merchant" to merchant,
-            "keyword" to string("在商户、分类或备注中搜索的关键词，用于「吃了什么」这类内容查询"),
+            "keyword" to string("在商户、分类或备注中搜索的关键词；「外卖」「夜宵」等没有对应分类的词用它，不要传 category"),
             "account" to account,
             "amountMin" to amountMin, "amountMax" to amountMax, "tags" to tags, "reimbursement" to reimbursement,
             "exclude" to exclude,
@@ -175,18 +175,18 @@ object AssistantTools {
     /** 工具声明不依赖账本，连接测试和工具能力探针可复用同一份。 */
     fun declarations(): List<FunctionDeclaration> = listOf(
         FunctionDeclaration(
-            "ledger_summary", "查询一个统计周期的收入、支出、结余或笔数。",
+            "ledger_summary", "汇总一个时间段的收入、支出、结余或笔数，返回总额。问「某段时间共花多少」用它；问每月分别多少用 ledger_trend，不能用总额代替。",
             schema(mapOf("metric" to Schema(type = Type.STRING, enum = listOf("amount", "count", "both"), description = "指标：金额、笔数或两者"))),
         ),
         FunctionDeclaration(
-            "ledger_breakdown", "按分类或商户分组排行，返回各组金额与笔数。",
+            "ledger_breakdown", "按分类或商户分组排行，返回各组金额与笔数。问「哪类花得多」「花在哪些商户」用它；问单个分类的总额用 ledger_summary。",
             schema(mapOf(
                 "groupBy" to Schema(type = Type.STRING, enum = listOf("category", "merchant"), description = "分组维度"),
                 "limit" to Schema(type = Type.INTEGER, description = "返回条数，1 到 10"),
             )),
         ),
         FunctionDeclaration(
-            "ledger_compare", "对比两个周期的金额或笔数，返回差额与可选比例。",
+            "ledger_compare", "对比两个周期的金额或笔数。问「比上月多花多少」「这个月花多了吗」用它；只问单个周期的金额用 ledger_summary。",
             schema(mapOf(
                 "metric" to Schema(type = Type.STRING, enum = listOf("amount", "count"), description = "对比指标"),
                 "baseline" to string("本月复盘用 recent_three_months，与前三个月同期月均对比；明确指定基期时省略"),
@@ -195,17 +195,17 @@ object AssistantTools {
             )),
         ),
         FunctionDeclaration(
-            "ledger_trend", "按周或按月查看一段时间内支出/收入的走势，返回每一段的金额与笔数。",
+            "ledger_trend", "按月或按周给出一段时间的金额序列。用户说「每个月」「逐月」「这几个月分别」时必须用它，不能用 ledger_summary 的总额代替。",
             schema(mapOf(
                 "groupBy" to Schema(type = Type.STRING, enum = listOf("week", "month"), description = "分组粒度：week 按周、month 按月"),
             )),
         ),
         FunctionDeclaration(
-            "ledger_budget", "查询账本已设置的月支出限额、所选月已用及剩余。若用户指定分类或其他范围，如实传参。",
+            "ledger_budget", "查询账本已设置的每月总支出限额、本月已用和剩余。只支持每月整月总限额，不接受分类、其他周期或任意日期范围；用户问分类预算或某段时间的预算时不要调用本工具，直接说明预算只支持每月总支出。",
             schema(),
         ),
         FunctionDeclaration(
-            "ledger_list", "列出符合条件的账单，可按最近或金额排序；查询待确认账单时传 state=review。",
+            "ledger_list", "列出符合条件的账单明细。问「吃了什么」「买了什么」「最近几笔」用它，明细由手机作答；问金额合计用 ledger_summary。查询待确认账单时传 state=review。",
             schema(mapOf(
                 "sort" to Schema(type = Type.STRING, enum = listOf("latest", "amount"), description = "排序方式"),
                 "limit" to Schema(type = Type.INTEGER, description = "返回条数，1 到 20"),

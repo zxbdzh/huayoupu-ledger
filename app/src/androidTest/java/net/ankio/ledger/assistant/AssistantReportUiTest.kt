@@ -16,6 +16,7 @@ import net.ankio.ledger.ui.MainActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,7 +36,7 @@ class AssistantReportUiTest {
         val vision = app.visionSettings
         val priorVision = vision.config()
         val priorAssistant = assistant.settings.config()
-        check(!priorVision.hasApiKey) { "逐月界面测试必须在未配置密钥的隔离应用运行" }
+        assumeTrue(!priorVision.hasApiKey)
         val ids = mutableListOf<Long>()
         val session = assistant.sessions.create("逐月餐饮合成验收").getString("id")
         val tag = "逐月验收${System.nanoTime().toString().takeLast(8)}"
@@ -124,7 +125,7 @@ class AssistantReportUiTest {
         val assistant = app.assistant
         val vision = app.visionSettings
         val priorVision = vision.config()
-        check(!priorVision.hasApiKey) { "估算界面测试必须在未配置密钥的隔离应用运行" }
+        assumeTrue(!priorVision.hasApiKey)
         val priorAssistant = assistant.settings.config()
         val priorTransport = assistant.transport
         val ids = mutableListOf<Long>()
@@ -681,6 +682,80 @@ class AssistantReportUiTest {
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
                 priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent)
             app.changed()
+        }
+    }
+
+    /** 真实模型在页面上完成外卖估算：确认前无金额，确认后可逐笔核对。 */
+    @Test
+    fun realModelTakeoutThroughWebUi() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        // W4 真实模型验收：使用应用内已配置模型，不注入受控传输。
+        assumeTrue(priorVision.hasApiKey)
+        val ids = mutableListOf<Long>()
+        // 隔离应用只放合成账单；先清掉本月残留，金额才能逐笔核对。
+        val monthStart = LocalDate.now().withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val nextMonth = LocalDate.now().plusMonths(1).withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        app.store.all().filter { it.bill.occurredAt in monthStart until nextMonth }.forEach { app.store.delete(it.id) }
+        val session = assistant.sessions.create("真实模型页面验收").getString("id")
+        assistant.showSession(session)
+        val tag = "真实页面${System.nanoTime().toString().takeLast(8)}"
+        val at = LocalDate.now().withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun seed(amount: Long, merchant: String, note: String = "") {
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "real-ui-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, note = note, tags = listOf(tag),
+            )).id
+        }
+        fun shot(web: WebUiProbe, name: String) {
+            if (InstrumentationRegistry.getArguments().getString("reportScreenshots") != "true") return
+            web.run("window.reportPainted=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.reportPainted=true))")
+            web.await("window.reportPainted")
+            instrumentation.uiAutomation.executeShellCommand("screencap -p").use { pfd ->
+                app.openFileOutput("$name.png", 0).use { out ->
+                    java.io.FileInputStream(pfd.fileDescriptor).copyTo(out)
+                }
+            }
+        }
+        try {
+            seed(1200, "合成外卖甲")
+            seed(1800, "合成乙", "明确外卖")
+            seed(6000, "合成堂食")
+            seed(9000, "合成未知餐饮")
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val web = WebUiProbe(scenario)
+                web.await("window.LedgerUI && document.readyState === 'complete'", 45_000)
+                web.run("go('assistant')")
+                web.await("!document.getElementById('asst-question').disabled", 30_000)
+                val turn = "document.querySelector('.asst-turn:last-child')"
+                web.run("document.getElementById('asst-question').value='这个月外卖花了多少';document.getElementById('asst-send').click()")
+                // 真实模型先给无金额的范围提议，金额只在用户确认后由本机重放。
+                web.await("$turn?.querySelectorAll('[data-choice-field=estimate]:enabled').length === 2", 120_000)
+                val scope = web.text("$turn.querySelector('.asst-note').textContent")
+                assertTrue(scope, scope.contains("外卖"))
+                assertFalse(scope, scope.contains("30.00"))
+                assertEquals("0", web.value("$turn.querySelectorAll('.asst-stats, .asst-report').length"))
+                shot(web, "assistant-w4-takeout-offer")
+                web.run("$turn.querySelector('[data-choice-field=estimate]').click()")
+                // 确认后由本机按同一范围重放：1200 + 1800 = 30 元两笔。
+                web.await("$turn.querySelector('.asst-stats') && !document.getElementById('asst-question').disabled", 120_000)
+                val result = web.text("$turn.textContent")
+                assertTrue(result, result.contains("30.00"))
+                shot(web, "assistant-w4-takeout-result")
+            }
+        } finally {
+            assistant.cancel()
+            assistant.sessions.delete(session)
+            ids.forEach(app.store::delete)
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
         }
     }
 }

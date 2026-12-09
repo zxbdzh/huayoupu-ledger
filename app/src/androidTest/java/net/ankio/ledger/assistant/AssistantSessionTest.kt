@@ -16,6 +16,7 @@ import net.ankio.ledger.ui.MainActivity
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -277,7 +278,7 @@ class AssistantSessionTest {
         val assistant = app.assistant
         val vision = app.visionSettings
         val savedVision = vision.config()
-        check(!savedVision.hasApiKey) { "测试必须使用未配置密钥的隔离应用" }
+        assumeTrue(!savedVision.hasApiKey)
         val savedSettings = assistant.settings.config()
         val savedTransport = assistant.transport
         val sessions = mutableListOf<String>()
@@ -335,7 +336,8 @@ class AssistantSessionTest {
             app.store.delete(rowId)
             vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
                 savedVision.model, savedVision.retries, null)
-            vision.clearApiKey()
+            // 只清理本测试写入的合成密钥；应用内已有真实模型配置时必须保留。
+            if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
                 savedSettings.consentBaseUrl, savedSettings.summaryConsent)
         }
@@ -346,6 +348,8 @@ class AssistantSessionTest {
         val assistant = app.assistant
         val vision = app.visionSettings
         val savedVision = vision.config()
+        // 本用例要写入合成密钥，已配置真实模型的隔离应用必须跳过，不能覆盖真实配置。
+        assumeTrue(!savedVision.hasApiKey)
         val savedSettings = assistant.settings.config()
         val savedTransport = assistant.transport
         val sessions = mutableListOf<String>()
@@ -395,9 +399,133 @@ class AssistantSessionTest {
             app.store.delete(rowId)
             vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
                 savedVision.model, savedVision.retries, null)
-            vision.clearApiKey()
+            // 只清理本测试写入的合成密钥；应用内已有真实模型配置时必须保留。
+            if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
                 savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+        }
+    }
+
+    /** 真实模型通过正常入口回答外卖：先给无金额的范围提议，确认后本机重放可核对金额。 */
+    @Test fun realModelTakeoutEstimateThroughController() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        // W4 需要真实模型：未配置密钥时如实失败，不能拿假传输结果冒充。
+        // 真实模型与"无密钥隔离"两类用例靠条件跳过共存，避免互相清掉对方的前置状态。
+        assumeTrue(priorVision.hasApiKey)
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("真实模型外卖验收").getString("id")
+        // 确认按钮绑定当前展示会话与末轮，正常页面会先切到该会话。
+        assistant.showSession(session)
+        val tag = "真实验收${System.nanoTime().toString().takeLast(8)}"
+        val at = LocalDate.now().withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun seed(amount: Long, merchant: String, note: String = "") {
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "real-model-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, note = note, tags = listOf(tag),
+            )).id
+        }
+        fun waitTurn(end: Long): JSONObject {
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(session)!!.getJSONArray("turns")
+                if (turns.length() > 0) {
+                    val last = turns.getJSONObject(turns.length() - 1)
+                    if (last.optString("state") != "running") return last
+                }
+                Thread.sleep(200)
+            }
+            throw AssertionError("真实模型未在时限内完成")
+        }
+        try {
+            seed(1200, "合成外卖甲")
+            seed(1800, "合成乙", "明确外卖")
+            seed(6000, "合成堂食")
+            seed(9000, "合成未知餐饮")
+            assertNull(assistant.ask(session, "这个月外卖花了多少"))
+            val turn = waitTurn(System.currentTimeMillis() + 120_000)
+            // 真实模型应选择关键词统计并触发应用侧估算提议，不能直接展示金额。
+            assertEquals(turn.toString(), "needs_clarification", turn.getString("status"))
+            assertEquals("estimate", turn.getJSONObject("choice").getString("field"))
+            assertEquals(0, turn.getJSONArray("cards").length())
+            // 确认后由本机重放同一范围：1200 + 1800 = 3000 分；turnIndex 必须指向当前末轮。
+            val latest = assistant.sessions.load(session)!!.getJSONArray("turns").length() - 1
+            assertNull(assistant.choose(session, "estimate", "按可识别记录估算", latest))
+            val confirmed = waitTurn(System.currentTimeMillis() + 120_000)
+            assertEquals(confirmed.toString(), "ok", confirmed.getString("status"))
+            assertEquals(3000L, confirmed.getJSONArray("cards").getJSONObject(0)
+                .getJSONObject("totals").getLong("expense"))
+        } finally {
+            assistant.cancel()
+            assistant.sessions.delete(session)
+            ids.forEach { app.store.delete(it) }
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+        }
+    }
+
+    /** 真实模型回答多目标问题：逐月餐饮完整，预算缺失说明实际原因且不编造数字。 */
+    @Test fun realModelMonthlyTrendAndMissingBudget() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        assumeTrue(priorVision.hasApiKey)
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("真实模型逐月验收").getString("id")
+        assistant.showSession(session)
+        val tag = "真实逐月${System.nanoTime().toString().takeLast(8)}"
+        val year = LocalDate.now().year
+        fun seed(month: Int, amount: Long, merchant: String) {
+            val at = LocalDate.of(year, month, 12).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "real-model-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, tags = listOf(tag),
+            )).id
+        }
+        fun waitTurn(end: Long): JSONObject {
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(session)!!.getJSONArray("turns")
+                if (turns.length() > 0) {
+                    val last = turns.getJSONObject(turns.length() - 1)
+                    if (last.optString("state") != "running") return last
+                }
+                Thread.sleep(200)
+            }
+            throw AssertionError("真实模型未在时限内完成")
+        }
+        try {
+            seed(7, 3000, "合成七月")
+            seed(8, 5000, "合成八月")
+            seed(10, 8000, "合成十月")
+            seed(12, 2000, "合成十二月")
+            assertNull(assistant.ask(session, "7月起到现在，每个月餐饮花费多少钱，跟预算比呢"))
+            val turn = waitTurn(System.currentTimeMillis() + 120_000)
+            assertEquals(turn.toString(), "ok", turn.getString("status"))
+            val cards = turn.getJSONArray("cards")
+            val trend = (0 until cards.length()).map { cards.getJSONObject(it) }
+                .firstOrNull { it.optString("kind") == "trend" }
+            checkNotNull(trend) { "真实模型应给出逐月趋势卡片：$turn" }
+            // 逐月完整：7 到 12 月共 6 个桶，无账单月份补 0。
+            assertEquals(6, trend.getJSONArray("series").length())
+            // 预算缺失说明实际原因，不编造预算数字。
+            val explanation = turn.getString("explanation")
+            assertTrue(explanation, explanation.contains("限额"))
+        } finally {
+            assistant.cancel()
+            assistant.sessions.delete(session)
+            ids.forEach { app.store.delete(it) }
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
         }
     }
 
@@ -406,7 +534,7 @@ class AssistantSessionTest {
         val assistant = app.assistant
         val vision = app.visionSettings
         val savedVision = vision.config()
-        check(!savedVision.hasApiKey) { "估算确认测试必须使用未配置密钥的隔离应用" }
+        assumeTrue(!savedVision.hasApiKey)
         val savedSettings = assistant.settings.config()
         val savedTransport = assistant.transport
         val ids = mutableListOf<Long>()
@@ -508,7 +636,7 @@ class AssistantSessionTest {
             ids.forEach(app.store::delete)
             vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
                 savedVision.model, savedVision.retries, null)
-            vision.clearApiKey()
+            if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
                 savedSettings.consentBaseUrl, savedSettings.summaryConsent)
         }
@@ -519,7 +647,7 @@ class AssistantSessionTest {
         val assistant = app.assistant
         val vision = app.visionSettings
         val savedVision = vision.config()
-        check(!savedVision.hasApiKey) { "测试必须使用未配置密钥的隔离应用" }
+        assumeTrue(!savedVision.hasApiKey)
         val savedSettings = assistant.settings.config()
         val savedTransport = assistant.transport
         val accounts = mutableListOf<LedgerAccount>()

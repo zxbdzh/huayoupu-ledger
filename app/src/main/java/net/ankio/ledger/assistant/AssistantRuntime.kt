@@ -318,9 +318,12 @@ class AssistantRuntime(
                     onUnsupportedTool = { unsupportedTool = true },
                     localContext = { "本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。" },
                     completionFeedback = {
-                        if (monthlyRange != null && cards["trend"] == null && failures.isEmpty() &&
+                        // 某个工具不支持该范围（如预算只认每月总支出）不等于其他目标可以不答；逐月仍缺时必须补齐。
+                        if (monthlyRange != null && cards["trend"] == null &&
+                            failures.none { it.status == "invalid_filter" } &&
                             toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
-                            "尚缺逐月结果，现有总额不能回答各月金额；请自行选择可返回月度序列的工具，保持原问日期与筛选。"
+                            "尚缺逐月结果，现有总额不能回答各月金额；请自行选择可返回月度序列的工具，保持原问日期与筛选。" +
+                                if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替逐月金额。" else ""
                         } else null
                     },
                 ))
@@ -354,23 +357,48 @@ class AssistantRuntime(
                     // 固定分类/日期等错误已作有限修正，但仍未确认估算时必须保留用户选择。
                     return AssistantResult("needs_clarification", pendingChoice?.optString("message").orEmpty())
                 }
-                val failure = failures.firstOrNull { it.status == "needs_clarification" } ?: failures.firstOrNull()
+                // 逐月场景由下方按原问范围回答或兜底补齐，模型侧的范围失败不抢先终止；只有必须让用户消歧的提议才优先返回。
+                val monthlyFallback = monthlyRange != null
+                val failure = failures.firstOrNull { it.status == "needs_clarification" }
+                    ?: failures.firstOrNull { !monthlyFallback }
                 if (failure != null) return AssistantResult(status = failure.status, explanation = failure.message)
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
                     return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
                 }
                 // 逐月正文与证据采用同一查询结果，不能因模型漏列月份或卡片标记而丢失。
+                // 多目标（逐月 + 预算对比）以逐月为准，缺口在正文里说明，不因问句含比较词就丢掉逐月结果。
                 if (monthlyRange != null && !suppressCards && comparison == null &&
-                    !COMPARISON_REQUEST.containsMatchIn(question) && !ADVICE_REQUEST.containsMatchIn(question) &&
+                    !ADVICE_REQUEST.containsMatchIn(question) &&
                     !REASON_QUESTION.containsMatchIn(question)) {
-                    val trend = cards["trend"] ?: return if (toolsUsed.get() > MAX_TOOL_CALLS) {
+                    val trend = cards["trend"] ?: run {
+                        // 模型偶尔漏掉逐月工具；逐月是本机可核实的固定能力，由应用按原问范围补齐，避免同一问法时好时坏。
+                        val args = JSONObject().put("from", monthlyRange.first.toString())
+                            .put("through", monthlyRange.second.toString()).put("groupBy", "month")
+                        monthlyDirection?.let { args.put("direction", it) }
+                        monthlyCategory?.let { args.put("category", it) }
+                        val fallback = queryService.execute("ledger_trend", args)
+                        // 本机确实没有匹配账单时如实说明，不笼统要求重试。
+                        if (fallback.optString("status") == "no_match") {
+                            return AssistantResult(
+                                "no_match",
+                                fallback.optString("message").ifBlank { "这段时间没有符合条件的账单" },
+                            )
+                        }
+                        fallback.takeIf { it.optString("status") == "ok" }?.optJSONObject("card")
+                    } ?: return if (toolsUsed.get() > MAX_TOOL_CALLS) {
                         AssistantResult("failed", error = "查询步骤太多，换个更具体的问法试试")
                     } else AssistantResult("needs_clarification", "这次没能核实各月金额，请重试逐月查询。")
                     onCard(trend)
                     val carry = trend.getJSONObject("detail").getJSONObject("carry")
                     onCarry(JSONObject(carry.toString()).put("metric", metric))
-                    return AssistantResult("ok", monthlyAnswer(trend, metric, monthlyRange.second))
+                    // 逐月数据与预算等不支持的范围一起回答，不能只报其中一项。
+                    val asksBudget = "预算" in question || "限额" in question
+                    val gap = failures.firstOrNull { it.status == "unsupported" && asksBudget }?.message
+                        // 模型没查预算时也要说明缺口，不能让逐月金额看起来像完成了整个问题。
+                        ?: if (asksBudget && !answeredBudget) "这次没有查到可核实的预算限额，暂不能做预算对比。" else null
+                    return AssistantResult("ok", monthlyAnswer(trend, metric, monthlyRange.second) +
+                        if (gap != null) "\n$gap。" else "")
                 }
                 val budgetComparison = answeredBudget && ("预算" in question || "限额" in question)
                 if (comparisonCard == null && (comparison != null ||

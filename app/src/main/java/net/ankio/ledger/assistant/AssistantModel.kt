@@ -235,7 +235,7 @@ object AssistantPrompt {
         keyword 的金额统计仅覆盖字面可识别的记录，手机会先询问用户是否估算；needs_clarification 表示必须等待用户，不能自称用户同意、改查全部父分类或靠其他工具绕过确认。ledger_list 是限量明细，不可把样本合计当总额。
         金额、笔数、结余用 ledger_summary，分类或商户排行用 ledger_breakdown，时期对比用 ledger_compare，走势用 ledger_trend。
         「这个月花多了吗」「本月支出分析」使用 ledger_compare，period=this_month、baseline=recent_three_months；明确要求和上月或指定日期比较时不要传 baseline。
-        吃了什么、买了什么、最近几笔或逐笔明细用 ledger_list，明细由手机作答。问某个二级分类的金额时保留该分类（如「咖啡」传 餐饮/咖啡、「外卖」传 外卖），不能把父分类总额当成子分类金额。
+        吃了什么、买了什么、最近几笔或逐笔明细用 ledger_list，明细由手机作答。问某个二级分类的金额时保留该分类（如「咖啡」传 餐饮/咖啡）；「外卖」「夜宵」这类账本没有对应分类的口语词要放进 keyword，不能传 category，否则会被当成不存在的分类。
         今天、上周等使用 period，最近 7 天用 days=7，近半年用 months=6，自定义日期使用 from/through，年份可省略。
         查询月支出限额、预算目标和执行情况用 ledger_budget，默认本月，有分类或其他周期时保留原条件。预算数字由手机回答。
         退款明细用 ledger_list、refund=any；退款金额汇总暂不支持，不能把实付统计或明细样本当作退款总额。待确认明细及笔数用 ledger_list、state=review，待确认退款同时传两项。

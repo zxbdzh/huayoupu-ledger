@@ -202,6 +202,11 @@ object AssistantOutbound {
                 }
                 "breakdown" -> {
                     putEnum(card, "groupBy", "merchant", "category")
+                    // 排行最多投影 10 行；满额时标出来，模型才知道可能还有更多。
+                    card.optJSONArray("rows")?.let {
+                        put("rowTotal", it.length())
+                        if (it.length() >= 10) put("truncated", true)
+                    }
                     put("rows", items(card, "rows", 10) { row ->
                         if (requiredMetric == "count") numbers(row, "count")
                         else if (requiredMetric == "both") numbers(row, "amount", "count")

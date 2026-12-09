@@ -461,6 +461,31 @@ class AssistantRuntimeTest {
         assertEquals("2026-10-01", trend.getString("from"))
     }
 
+    /** 排行超过展示上限时，出站仍告诉模型总行数，避免把前 10 个当成全部。 */
+    @Test
+    fun breakdownTellsModelHowManyRowsExist() = withStore { store ->
+        store.merge((1..12).map { i ->
+            row("2026-12-0${(i % 7) + 1}", 1000L * i, "合成商户$i", category = "餐饮")
+        })
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_breakdown", """{"period":"this_month","direction":"expense","groupBy":"merchant"}"""),
+            FakeTransport.text("排行如下\n[[cards:breakdown]]"),
+        ))
+        runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "这个月各商户支出排行",
+                onCard = {},
+            )
+        }
+        val messages = transport.requests.last().getJSONArray("messages")
+        val payload = (0 until messages.length()).map { messages.getJSONObject(it) }
+            .first { it.optString("role") == "tool" }.let { JSONObject(it.getString("content")) }
+        // 投影结果在 summary 里：满 10 行时标记可能被截断。
+        val summary = payload.getJSONObject("summary")
+        assertEquals(10, summary.getJSONArray("rows").length())
+        assertTrue(summary.toString(), summary.optBoolean("truncated"))
+    }
+
     /** 关键词统计是可识别记录的估算；模型声称同意不构成用户确认。 */
     @Test
     fun keywordEstimateNeedsAppConfirmationBeforeAnyAmountLeavesThePhone() = withStore { store ->

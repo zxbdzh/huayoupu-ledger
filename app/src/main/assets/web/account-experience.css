@@ -83,7 +83,9 @@
 #manual-panel .manual-body{overflow:hidden}
 #manual .category-grid{grid-auto-rows:max-content;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px 2px;padding:8px 0 14px;overflow:auto;overscroll-behavior:contain;align-content:start;min-height:64px;flex:0 1 auto}
 /* 展开二级分类时网格占满剩余高度，父级与第一行二级才能同时可见。 */
-#manual.category-expanded .category-grid{flex:1 1 auto}
+/* 展开时看不到第一行二级是真实回归：先让出导入入口，再给网格下限，避免被金额区挤到 147px。 */
+#manual.category-expanded .entry-import{display:none}
+#manual.category-expanded .category-grid{flex:1 1 auto;min-height:180px}
 /* 分类少（如收入仅 3 个）时，把金额与键盘这组推到底部，空白留在中间而不是堆在分类下方。 */
 #manual .manual-amount{margin-top:auto}
 #manual .category-choice{padding:4px 2px;min-height:84px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:7px;background:transparent;border-radius:14px;font-size:12px;line-height:1.3;color:#4b566a}

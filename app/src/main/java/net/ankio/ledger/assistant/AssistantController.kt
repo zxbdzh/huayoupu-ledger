@@ -397,6 +397,7 @@ class AssistantController(private val app: LedgerApp) {
                 val text = response.getJSONArray("choices").getJSONObject(0)
                     .getJSONObject("message").optString("content").trim()
                 if (text.isNotEmpty()) sessions.setSummary(sessionId, text, from + batch.size)
+            }
         }
     }
 

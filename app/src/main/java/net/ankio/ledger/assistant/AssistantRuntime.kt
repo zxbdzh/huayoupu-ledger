@@ -1042,7 +1042,7 @@ class AssistantRuntime(
         val METRIC_DENIAL = Regex(
             "(?:不要|不看|不用|不算|不需要|不必|免了|去掉|排除|(?<![类分区域级个性特识告])别(?:提|说|讲|算|看|给我?|再|统计|按))",
         )
-        val MONTH_TO_DATE = Regex("(?<![\\d年月日])(?:(\\d{4})\\s*年\\s*)?(\\d{1,2})\\s*月\\s*(?:起\\s*)?(?:(?:到|至)\\s*(?:现在|今天|今日)|至今)")
+        val MONTH_TO_DATE = Regex("(?<![\\d年月日])(?:(\\d{4})\\s*年\\s*)?(\\d{1,2})\\s*月\\s*(?:起\\s*)?(?:(?:到|至)\\s*(?:现在|今天|今日|这个?月|本月|如今|当前)|至今)")
         val AMBIGUOUS_MONTH_TO_DATE = Regex("\\d{1,2}\\s*月\\s*(?:或(?:者)?|还是)\\s*${MONTH_TO_DATE.pattern}")
         val MONTHLY_REQUEST = Regex("每\\s*个?\\s*月|逐月|按月|分月")
         val MONTHLY_EXPENSE = Regex("花费|开销|支出|花了多少")

@@ -436,6 +436,32 @@ class AssistantRuntimeTest {
         assertEquals("2026-07-01", trend.getString("from"))
     }
 
+    /** 「7月到这个月」是「7月起到现在」的口语说法，同样必须按逐月回答。 */
+    @Test
+    fun monthToThisMonthUsesMonthlyRange() = withStore { store ->
+        store.merge(listOf(
+            row("2026-07-12", 3000, "合成七月"),
+            row("2026-08-12", 5000, "合成八月"),
+            row("2026-10-15", 8000, "合成十月"),
+            row("2026-12-02", 2000, "合成十二月"),
+        ))
+        val transport = FakeTransport(listOf(
+            FakeTransport.toolCall("ledger_trend", """{"period":"this_month","category":"餐饮","direction":"expense","groupBy":"month"}"""),
+            FakeTransport.text("每月餐饮如下\n[[cards:trend]]"),
+        ))
+        val cards = mutableListOf<JSONObject>()
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }, transport).run(
+                "https://example.test/v1", "synthetic-key", "test-model", "7月到这个月 餐饮每个月花了多少钱？",
+                onCard = { cards += it },
+            )
+        }
+        assertEquals(result.explanation, "ok", result.status)
+        val trend = cards.first { it.getString("kind") == "trend" }
+        assertEquals(6, trend.getJSONArray("series").length())
+        assertEquals("2026-07-01", trend.getString("from"))
+    }
+
     /** 「最近三个月」这类中文数字时长同样要算成 3 个整月。 */
     @Test
     fun recentThreeMonthsMonthlyResolvesChineseNumber() = withStore { store ->

@@ -64,9 +64,22 @@ class AssistantRuntime(
         // 只忽略句尾礼貌语，避免带额外操作的请求也被当成状态核对。
         val statusIntent = STATUS_POLITE_SUFFIX.replace(intent, "").trimEnd()
         if (requestsWrite(intent, statusIntent)) return writeRefusal()
-        // 先识别明确的退款汇总问题，否则模型漏传退款条件会拿普通支出作答。
+        // 退款和报销的金额都由本机算：模型拿不到这些数，也不能拿普通支出顶替。
         if (REFUND_TOTAL_REQUEST.containsMatchIn(intent)) {
-            return AssistantResult(status = "unsupported", explanation = "暂不支持汇总退款金额，可查询退款账单明细。")
+            val chosen = selection?.optString("refundKind").orEmpty()
+            if (chosen !in REFUND_CHOICES) {
+                onChoice(JSONObject().put("field", "refundKind")
+                    .put("candidates", org.json.JSONArray(REFUND_CHOICES)))
+                return AssistantResult(
+                    "needs_clarification",
+                    "退款有两种算法：看钱是哪天记进来的，或者看原来那笔消费是哪天的。",
+                )
+            }
+            val period = REFUND_PERIODS.entries.firstOrNull { intent.contains(it.key) }?.value ?: "this_month"
+            return AssistantResult("ok", refundAnswer(queryService.refundSummary(JSONObject().put("period", period)), chosen))
+        }
+        if (REIMBURSEMENT_OUTSTANDING.containsMatchIn(intent)) {
+            return AssistantResult("ok", reimbursementAnswer(queryService.reimbursementOutstanding()))
         }
         // 选择与依据均由 Controller 从当前会话最后一轮取回，不交给模型推断授权。
         if (selection?.optString("advice") in ADVICE_CHOICES) selection?.optJSONObject("adviceEvidence")?.let { evidence ->
@@ -664,6 +677,35 @@ class AssistantRuntime(
         return "$countText，$averageText。"
     }
 
+    /** 退款按哪种时间算：数字只在本机，措辞要把口径说清。 */
+    private fun refundAnswer(summary: JSONObject, kind: String): String {
+        val range = spokenRange(summary.getString("from"), summary.getString("through"))
+        return if (kind == REFUND_CHOICES[0]) {
+            val count = summary.getInt("recordedCount")
+            if (count == 0) "$range 没有新记录的退款。"
+            else "$range 新记录了 $count 次退款，共 ${centsToText(summary.getLong("recordedCents"))} 元。"
+        } else {
+            val count = summary.getInt("consumedCount")
+            if (count == 0) "$range 消费的账单还没有退款记录。"
+            else "$range 消费的账单里，$count 笔有退款，累计退了 ${centsToText(summary.getLong("consumedCents"))} 元。"
+        }
+    }
+
+    /** 待回款只算有申请依据的部分；只标记需报销的支出单列，不能并进金额。 */
+    private fun reimbursementAnswer(summary: JSONObject): String {
+        val claimCount = summary.getInt("claimCount")
+        val head = if (claimCount == 0) {
+            "还没有已提交的报销申请。"
+        } else {
+            val claim = centsToText(summary.getLong("claimCents"))
+            val received = centsToText(summary.getLong("receivedCents"))
+            val outstanding = centsToText(summary.getLong("outstandingCents"))
+            "已提交的报销里，申请 $claim 元，已回 $received 元，还有 $outstanding 元没回款。"
+        }
+        val marked = summary.getInt("markedOnlyCount")
+        return head + if (marked == 0) "" else "另有 $marked 笔只标了需报销、还没提交申请，进度未知。"
+    }
+
     private fun compareLastQueryThisMonth(
         question: String,
         previous: JSONObject?,
@@ -1159,6 +1201,19 @@ class AssistantRuntime(
         // 「为什么多了」的两种基准；值只在本机使用，不进入出站内容。
         const val REASON_PREVIOUS = "previous"
         const val REASON_THREE_MONTHS = "three_months"
+        // 退款两种口径与常见周期说法；两者都只在本机解析，不交给模型。
+        val REFUND_CHOICES = listOf("这段时间新记的退款", "这段时间消费后来退的")
+        private val REFUND_PERIODS = linkedMapOf(
+            "今天" to "today", "昨天" to "yesterday", "这周" to "this_week", "本周" to "this_week",
+            "上周" to "last_week", "这个月" to "this_month", "本月" to "this_month", "上个月" to "last_month",
+            "上月" to "last_month", "这季度" to "this_quarter", "本季度" to "this_quarter",
+            "上季度" to "last_quarter", "今年" to "this_year", "去年" to "last_year",
+        )
+        private val REIMBURSEMENT_OUTSTANDING = Regex(
+            "(?:报销|回款).{0,8}(?:没报|未报|没到账|未到账|没下来|待回款|还差)" +
+                "|(?:还有|还剩|剩下).{0,6}(?:多少|几笔).{0,8}(?:没报|未报|没到账|未到账|待回款)" +
+                "|待回款(?:多少|金额)",
+        )
         val ADVICE_CHOICES = listOf("想听建议", "只看事实")
         val VAGUE_COMPARISON = Regex("(?:最近|近期|这阵子|这段时间).*?(?:花得?多(?!少)|花多(?!少)|花费多(?!少)|支出多(?!少)|开销大)")
         val EXPLICIT_BASELINE = Regex("(?:和|与|比|对比).*(?:上月|上个月|前三个月|去年|预算|限额)")

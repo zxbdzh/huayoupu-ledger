@@ -2080,24 +2080,102 @@ class AssistantRuntimeTest {
     }
 
     @Test
-    fun refundTotalIsRejectedBeforeModelCanChooseAnUnfilteredTrend() = withStore { store ->
+    fun refundTotalAsksForTheTimeBasisBeforeAnyModelRequest() = withStore { store ->
         val record = row("2026-11-02", 8000, "合成退款商户")
         val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000)
         store.merge(listOf(record.copy(bill = record.bill.copy(refund = refund))))
         for (question in listOf("2026 年 11 月退款总额是多少？", "这段时间一共退了多少钱？", "这个月退了多少钱")) {
-            val transport = FakeTransport(listOf(
-                FakeTransport.toolCall("ledger_trend", """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","groupBy":"month"}"""),
-                FakeTransport.text("退款总额是 80 元。"),
-            ))
+            val transport = FakeTransport(listOf(FakeTransport.text("退款总额是 80 元。")))
+            val choices = mutableListOf<JSONObject>()
             val result = runBlocking {
                 AssistantRuntime(AssistantQueryService(store, zone), transport).run(
-                    "https://example.test/v1", "k", "m", question, onCard = {},
+                    "https://example.test/v1", "k", "m", question, onCard = {}, onChoice = { choices += it },
                 )
             }
-            assertEquals(question, "unsupported", result.status)
-            assertTrue(result.explanation.contains("暂不支持汇总退款金额"))
+            assertEquals(question, "needs_clarification", result.status)
+            // 先让用户选口径，不能由模型挑一个时间或拿普通支出顶替。
+            assertEquals("refundKind", choices.single().getString("field"))
+            assertEquals(2, choices.single().getJSONArray("candidates").length())
             assertTrue(transport.requests.isEmpty())
         }
+    }
+
+    /** 两种退款口径分开算：按记录时间是增量，按消费时间是原单累计已退。 */
+    @Test
+    fun refundTotalsDistinguishRecordedIncrementFromConsumedRefund() = withStore { store ->
+        // 11 月消费 100 元，先退 20（11 月记），再退 10（12 月记）。
+        val payment = row("2026-11-02", 10000, "合成退款商户").bill.copy(transactionId = "SYNTH-PAY-1")
+        val capture = Capture(Source.OCR, "shake:com.tencent.mm", "合成付款页面", at("2026-11-02"))
+        store.ingest(capture, payment)
+        store.ingest(capture.copy(text = "合成退款页", receivedAt = at("2026-11-05")),
+            payment.copy(amountCents = 8000, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, 2000)))
+        store.ingest(capture.copy(text = "合成退款页", receivedAt = at("2026-12-03")),
+            payment.copy(amountCents = 7000, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, 3000)))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+
+        // 11 月按记录时间：只算 11 月记的那 20 元。
+        val november = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "上个月退了多少钱",
+                selection = JSONObject().put("refundKind", "这段时间新记的退款"), onCard = {},
+            )
+        }
+        assertEquals("ok", november.status)
+        assertTrue(november.explanation, november.explanation.contains("20.00 元"))
+
+        // 11 月按消费时间：这笔 11 月消费到现在累计退了 30 元。
+        val consumed = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "上个月退了多少钱",
+                selection = JSONObject().put("refundKind", "这段时间消费后来退的"), onCard = {},
+            )
+        }
+        assertTrue(consumed.explanation, consumed.explanation.contains("30.00 元"))
+    }
+
+    /** 待回款只算已提交的申请；只标记需报销的支出单列，不并进金额。 */
+    @Test
+    fun reimbursementOutstandingSplitsSubmittedClaimsFromMarkedOnlyExpenses() = withStore { store ->
+        val submittedRecord = store.saveEdited(row("2026-11-02", 10000, "合成已提交").copy(requiresReimbursement = true))
+        val draftRecord = store.saveEdited(row("2026-11-03", 6000, "合成草稿单").copy(requiresReimbursement = true))
+        store.saveEdited(row("2026-11-04", 3000, "合成只标记").copy(requiresReimbursement = true))
+        val db = store.writableDatabase
+        val submittedClaim = "11111111-1111-4111-8111-111111111111"
+        val draftClaim = "22222222-2222-4222-8222-222222222222"
+        fun claim(uid: String, submittedAt: Long) = db.execSQL(
+            "INSERT INTO reimbursement_claims(uid,payload) VALUES(?,?)",
+            arrayOf(uid, JSONObject().put("uid", uid).put("title", "合成报销").put("submittedAt", submittedAt).toString()),
+        )
+        fun expense(uid: String, requested: Long) = db.execSQL(
+            "INSERT INTO reimbursement_expenses(record_uid,payload) VALUES(?,?)",
+            arrayOf(uid, JSONObject().put("recordUid", uid).put("requestedCents", requested).toString()),
+        )
+        fun item(recordUid: String, claimUid: String) = db.execSQL(
+            "INSERT INTO reimbursement_items(record_uid,claim_uid) VALUES(?,?)", arrayOf(recordUid, claimUid),
+        )
+        // 已提交：申请 80 元；草稿单：申请 60 元但不该计入；回款 30 元只归已提交那张。
+        claim(submittedClaim, at("2026-11-10"))
+        claim(draftClaim, 0L)
+        expense(submittedRecord.uid, 8000)
+        expense(draftRecord.uid, 6000)
+        item(submittedRecord.uid, submittedClaim)
+        item(draftRecord.uid, draftClaim)
+        db.execSQL(
+            "INSERT INTO reimbursement_repayments(uid,claim_uid,source_uid,amount,received_at,note) VALUES(?,?,?,?,?,?)",
+            arrayOf("33333333-3333-4333-8333-333333333333", submittedClaim, null, 3000L, at("2026-11-20"), ""),
+        )
+
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") },
+                FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "还有多少报销没到账？", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        // 80 - 30 = 50；草稿单的 60 元和只标记的 3000 分都不能并进来。
+        assertTrue(result.explanation, result.explanation.contains("还有 50.00 元没回款"))
+        assertTrue(result.explanation, result.explanation.contains("1 笔只标了需报销"))
+        assertFalse(result.explanation, result.explanation.contains("140.00 元"))
     }
 
     @Test

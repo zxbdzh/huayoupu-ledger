@@ -18,6 +18,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 /** 用手机实际会话、账本和发送入口跑同一段对话，模型端完全由本测试替代。 */
 @RunWith(AndroidJUnit4::class)
 class PhaseOneChatIntegrationTest {
+    private fun at(day: String): Long =
+        LocalDate.parse(day).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
     private fun waitForIdle(assistant: AssistantController) {
         val end = android.os.SystemClock.elapsedRealtime() + 10_000
         while (assistant.isRunning && android.os.SystemClock.elapsedRealtime() < end) Thread.sleep(30)
@@ -64,6 +67,82 @@ class PhaseOneChatIntegrationTest {
             vision.save(prior.enabled, prior.consent, prior.provider, prior.baseUrl, prior.model, prior.retries, null)
             if (!prior.hasApiKey) vision.clearApiKey()
             assistant.settings.save(config.enabled, config.chatConsent, config.model, config.consentBaseUrl, config.summaryConsent, config.rawQuestionConsent)
+        }
+    }
+
+    /** 退款先问口径：两种算法并排给按钮，金额仍由本机算。 */
+    @Test fun refundQuestionOffersTwoTimeBasesThenAnswersLocally() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val oldVision = vision.config()
+        val oldConfig = assistant.settings.config()
+        val oldTransport = assistant.transport
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        val session = assistant.sessions.create("退款口径验收").getString("id")
+        val url = "https://refund.invalid/v1"
+        val payment = ParsedBill(10000, Direction.EXPENSE, "合成退款商户", "餐饮", at("2026-11-02"), "SYNTH-REFUND-1", true, "", true)
+        val capture = Capture(Source.OCR, "shake:com.tencent.mm", "合成付款页面", at("2026-11-02"))
+        val created = mutableListOf<Long>()
+        try {
+            created += (app.store.ingest(capture, payment) as net.ankio.ledger.data.IngestResult.Saved).record.id
+            app.store.ingest(capture.copy(text = "合成退款页", receivedAt = at("2026-11-05")),
+                payment.copy(amountCents = 8000, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, 2000)))
+            assistant.showSession(session)
+            vision.save(false, false, "custom", url, "test", 0, if (oldVision.hasApiKey) null else "synthetic-test-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests += JSONObject(body.toString())
+                    return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", JSONObject().put("content", "好的。"))))
+                }
+            }
+            assertNull(assistant.ask(session, "上个月退了多少钱"))
+            waitForIdle(assistant)
+            val turn = assistant.sessions.load(session)!!.getJSONArray("turns").let { it.getJSONObject(it.length() - 1) }
+            assertEquals("needs_clarification", turn.optString("status"))
+            assertEquals("refundKind", turn.getJSONObject("choice").optString("field"))
+            assertEquals("不重算金额也不问模型", 0, requests.size)
+            ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
+                val web = net.ankio.ledger.WebUiProbe(scenario)
+                web.ready()
+                web.run("go('assistant')")
+                web.await("document.querySelector('[data-choice-field=refundKind]')")
+                assertEquals("2", web.value("document.querySelectorAll('[data-choice-field=refundKind]').length"))
+                if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") != "true") return@use
+                // 主题可能残留上一轮，截图前显式指定，避免深浅对照失真。
+                val dark = InstrumentationRegistry.getArguments().getString("darkChat") == "true"
+                web.run("document.documentElement.dataset.theme='${if (dark) "dark" else "light"}'")
+                android.os.SystemClock.sleep(650)
+                web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
+                web.await("window.phaseOnePaint")
+                val copied = java.util.concurrent.CountDownLatch(1)
+                var status = -1
+                lateinit var bitmap: android.graphics.Bitmap
+                scenario.onActivity { activity ->
+                    val view = activity.window.decorView
+                    bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                    android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
+                        android.os.Handler(android.os.Looper.getMainLooper()))
+                }
+                try {
+                    assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(android.view.PixelCopy.SUCCESS, status)
+                    java.io.File(app.getExternalFilesDir(null), "phase-one-refund.png").outputStream().use {
+                        assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally { bitmap.recycle() }
+            }
+        } finally {
+            assistant.cancel(); assistant.transport = oldTransport
+            assistant.sessions.delete(session)
+            app.store.all().filter { it.capture.receivedAt == at("2026-11-02") && it.bill.merchant == "合成退款商户" }
+                .forEach { app.store.delete(it.id) }
+            created.forEach { if (app.store.get(it) != null) app.store.delete(it) }
+            vision.save(oldVision.enabled, oldVision.consent, oldVision.provider, oldVision.baseUrl, oldVision.model, oldVision.retries, null)
+            if (!oldVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(oldConfig.enabled, oldConfig.chatConsent, oldConfig.model, oldConfig.consentBaseUrl,
+                oldConfig.summaryConsent, oldConfig.rawQuestionConsent)
         }
     }
 

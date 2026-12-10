@@ -4,6 +4,7 @@ import net.ankio.ledger.core.ConsumerIndices
 import net.ankio.ledger.core.ConsumerIndicesCalculator
 import net.ankio.ledger.core.Direction
 import net.ankio.ledger.core.IndexReading
+import net.ankio.ledger.core.StreakCalculator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -273,6 +274,36 @@ class LedgerReadView(private val store:LedgerStore) {
             while(c.moveToNext())days.put(JSONObject().put("day",c.getString(0).toInt()).put("direction",c.getString(1)).put("amount",c.getLong(2)))
         };result.put("days",days)
         result.put("postedCount",store.readableDatabase.rawQuery("SELECT COUNT(*) FROM records r WHERE state='POSTED' AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)$scope",null).use { it.moveToFirst();it.getInt(0) })
+        result.put("streak", streak(month))
         return result
+    }
+
+    /** 当月连续记账：从 1 号到今天，逐日判断是否已经入过账。 */
+    internal fun streak(month: String): JSONObject {
+        val today = LocalDate.now()
+        val first = LocalDate.parse("$month-01")
+        val monthEnd = first.plusMonths(1).minusDays(1)
+        if (first.isAfter(today)) return JSONObject().put("recorded", 0).put("current", 0).put("longest", 0)
+        // 当月只数到今天，已经过完的月份按整月算。
+        val last = if (monthEnd.isAfter(today)) today else monthEnd
+
+        val zone = ZoneId.systemDefault()
+        val start = first.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = last.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val recorded = mutableSetOf<String>()
+        store.readableDatabase.rawQuery(
+            "SELECT DISTINCT strftime('%Y-%m-%d',occurred_at/1000,'unixepoch','localtime') FROM records r " +
+                "WHERE state='POSTED' AND occurred_at>=? AND occurred_at<? " +
+                "AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)",
+            arrayOf(start.toString(), end.toString()),
+        ).use { cursor -> while (cursor.moveToNext()) cursor.getString(0)?.let(recorded::add) }
+
+        val days = (0..java.time.temporal.ChronoUnit.DAYS.between(first, last).toInt())
+            .map { first.plusDays(it.toLong()).toString() in recorded }
+        val streaks = StreakCalculator.compute(days)
+        return JSONObject()
+            .put("recorded", streaks.recorded)
+            .put("current", streaks.current)
+            .put("longest", streaks.longest)
     }
 }

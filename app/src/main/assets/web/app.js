@@ -15,7 +15,7 @@ function clickOrigin(){return Date.now()-lastControlAt<1200?controlBounds(lastCo
 function nativeOrigin(control){const r=controlBounds(control);if(!r)return '{}';const left=Math.max(0,r.left),top=Math.max(0,r.top),width=Math.max(0,Math.min(innerWidth,r.left+r.width)-left),height=Math.max(0,Math.min(innerHeight,r.top+r.height)-top);return JSON.stringify({left,top,width,height,radius:Math.min(r.radius,width/2,height/2),viewportWidth:innerWidth})}
 document.addEventListener('click',e=>{const control=e.target.closest('button,[role="button"]');if(control){lastControl=control;lastControlAt=Date.now()}},true);
 let automatic={enabled:false,applications:[]},screenshotStorage={},captureHealth={enabled:false,ready:false},visionAi={},visionFormLoaded=false,merchantProfiles=[],cloudBackup={};
-let records=[],channels={},accounts=[],bankOptions=[],customCategories={expense:[],income:[]},categoryTree={expense:[],income:[]},categoryNames={expense:{},income:{}},categoryIcons={expense:{},income:{}},categoryIconChoices=[],categoryMigrationNotified=false,automationRunning=false,filter='expense',page='ledger',month=localMonth(Date.now()),draft=null,working=false,importAi=false,importError='',previewUrl='',timer;
+let records=[],streak=null,channels={},accounts=[],bankOptions=[],customCategories={expense:[],income:[]},categoryTree={expense:[],income:[]},categoryNames={expense:{},income:{}},categoryIcons={expense:{},income:{}},categoryIconChoices=[],categoryMigrationNotified=false,automationRunning=false,filter='expense',page='ledger',month=localMonth(Date.now()),draft=null,working=false,importAi=false,importError='',previewUrl='',timer;
 // 周期记账补出来的账来源是 MANUAL，靠 origin 单独标出来，否则会被读成手工记的。
 const captureName=r=>r.origin==='周期记账'?'周期':(r.captureMode==='page'||['page_auto','wechat_auto','payment_auto'].some(origin=>String(r.origin||'').startsWith(origin))||/^(page_auto|wechat_auto|payment_auto)/.test(String(r.diagnostic?.trigger||''))?'自动记账':sourceNames[r.source]);
 const sourceNames={OCR:'摇一摇',IMAGE:'图片导入',SMS:'自动 · 短信',NOTIFICATION:'自动 · 通知',MANUAL:'手动'};
@@ -54,7 +54,9 @@ function render(){
  const selected=filter==='income'?'income':'expense',direction=selected==='income'?'INCOME':'EXPENSE';
  document.querySelector('.balance-title').textContent=selected==='income'?'本月收入':'本月支出';
  document.querySelector('.balance-number').innerHTML=`<small>¥</small> ${money(total[selected])}`;
- $('home-count').textContent=`共 ${total[selected+'Count']??list.filter(r=>r.direction===direction).length} 笔${selected==='income'?'收入':'消费'}`;
+ // 连续记账不分收支，跟着首屏的笔数一起展示；没有连续时不占位。
+ const streakNote=streak&&streak.current>0?` · 连续 ${streak.current} 天`:'';
+ $('home-count').textContent=`共 ${total[selected+'Count']??list.filter(r=>r.direction===direction).length} 笔${selected==='income'?'收入':'消费'}${streakNote}`;
  document.querySelector('.totals').innerHTML=`<div>收入 ¥ ${money(total.income)}</div><div>支出 ¥ ${money(total.expense)}</div>`;
  drawChart(list,new Date(),ledgerView?.summary?.days);
  const previous=localMonth(new Date(Number(y),Number(m)-2,1).getTime()),before=ledgerView?.summary?.previous?.[selected]??sums(records.filter(r=>r.state==='POSTED'&&localMonth(r.occurredAt)===previous))[selected];
@@ -238,7 +240,7 @@ function refresh(){
   viewKey=result.viewKey||'';dataRevision=result.dataRevision||'';loadedScope=scope;
   ledgerView=result.ledgerView||null;
   if(retainTail&&ledgerView){ledgerView.hasMore=previousView.hasMore;ledgerView.nextCursor=previousView.nextCursor}
-  recognitionTasks=result.recognitionTasks||[];channels=result.channels;accounts=result.accounts||[];bankOptions=result.bankOptions||[];customCategories=result.customCategories||{expense:[],income:[]};categoryTree=result.categoryTree||{expense:[],income:[]};categoryNames=result.categoryNames||{expense:{},income:{}};if(result.categoryMigration&&!categoryMigrationNotified){categoryMigrationNotified=true;notify(`分类已升级，共调整 ${result.categoryMigration.changed} 笔账单`)};automationRunning=!!result.automationRunning;automatic=result.automatic||{enabled:false,applications:[]};visionAi=result.visionAi||{};cloudBackup=result.cloudBackup||{};merchantProfiles=result.merchantProfiles||[];screenshotStorage=result.screenshotStorage||{};captureHealth=result.captureHealth||{enabled:false,ready:false};
+  recognitionTasks=result.recognitionTasks||[];streak=result.streak||null;channels=result.channels;accounts=result.accounts||[];bankOptions=result.bankOptions||[];customCategories=result.customCategories||{expense:[],income:[]};categoryTree=result.categoryTree||{expense:[],income:[]};categoryNames=result.categoryNames||{expense:{},income:{}};if(result.categoryMigration&&!categoryMigrationNotified){categoryMigrationNotified=true;notify(`分类已升级，共调整 ${result.categoryMigration.changed} 笔账单`)};automationRunning=!!result.automationRunning;automatic=result.automatic||{enabled:false,applications:[]};visionAi=result.visionAi||{};cloudBackup=result.cloudBackup||{};merchantProfiles=result.merchantProfiles||[];screenshotStorage=result.screenshotStorage||{};captureHealth=result.captureHealth||{enabled:false,ready:false};
   categoryIcons=result.categoryIcons||{expense:{},income:{}};categoryIconChoices=result.categoryIconChoices||[];
   MonthlyBudget.update(result.monthlyBudgetCents);
   showUndo(result.pendingDeletion);render();syncTaskEditor();syncRecordHistory();return true;

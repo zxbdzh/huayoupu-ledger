@@ -461,6 +461,8 @@ class LedgerWebBridge(private val activity: MainActivity) {
             .put("cloudBackup", cloudBackupSnapshot())
             .put("merchantProfiles", merchantProfilesSnapshot())
             .put("status", app.channels.lastStatus())
+            // 首页的连续记账徽章：按当月算，跟着快照一起下发，不必让列表接口多查一次。
+            .put("streak", LedgerReadView(app.store).streak(LocalDate.now().toString().take(7)))
     } catch (_: Exception) {
         // An explicit error avoids making a failed read look like an empty ledger.
         failure("账本读取失败，请稍后重试").put("version", BuildConfig.VERSION_NAME)

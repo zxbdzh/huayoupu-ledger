@@ -14,6 +14,8 @@ const AssistantScreen = (() => {
   const expandedStats = new Set();
   // 用户在本机选中的卡行：只描述下一条问句要接着问谁，问句发出后即失效。
   let pendingPick = null;
+  // 按次证据只服务下一问，发出、切换会话或新建后立即失效。
+  let pendingEvidence = null;
 
   const el = (id) => document.getElementById(id);
   const money = (cents) => {
@@ -56,7 +58,7 @@ const AssistantScreen = (() => {
   function open() {
     readSnapshot();
     ensureSession();
-    pendingPick = null;
+    pendingPick = null; pendingEvidence = null;
     session = currentId ? readSession(currentId) : null;
     draw();
     // 内容高度在首帧后才稳定，补一次滚动，确保打开就停在最新一轮。
@@ -68,7 +70,7 @@ const AssistantScreen = (() => {
 
   function close() {
     stopPolling();
-    pendingPick = null;
+    pendingPick = null; pendingEvidence = null;
     // 普通浏览器也会经过关闭回调；有原生桥时仍需清除临时商户授权。
     bridge?.assistantShowSession?.('');
   }
@@ -161,7 +163,7 @@ const AssistantScreen = (() => {
         currentId = button.dataset.id;
         renderedTurns = 0;
         // 选中的卡行属于原会话，切换后不能继续指向它。
-        pendingPick = null;
+        pendingPick = null; pendingEvidence = null;
         session = readSession(currentId);
         drawList();
         drawLog();
@@ -244,6 +246,13 @@ const AssistantScreen = (() => {
       button.onclick = (event) => {
         event.stopPropagation();
         pick(Number(button.dataset.pickTurn), Number(button.dataset.pickCard), Number(button.dataset.pickRow));
+      };
+    });
+    // 按次证据：先选哪一笔，再勾要发送的字段。
+    box.querySelectorAll('[data-evidence-turn]').forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        openEvidence(Number(button.dataset.evidenceTurn), Number(button.dataset.evidenceCard));
       };
     });
     // 明细卡的行可回到原账单；本机核对仍存在才打开，避免按旧行号指到别的记录。
@@ -493,7 +502,9 @@ const AssistantScreen = (() => {
       </div>`;
     }).join('');
     const caption = [range, ...filters].filter(Boolean).join(' · ');
-    return `<section class="asst-records" aria-label="对应账单"><div class="asst-records-caption">${escapeHtml(caption)}</div>${rows}</section>`;
+    return `<section class="asst-records" aria-label="对应账单"><div class="asst-records-caption">${escapeHtml(caption)}</div>${rows}
+      <button type="button" class="asst-detail" data-evidence-turn="${turn}" data-evidence-card="${index}">发一笔给模型解释</button>
+    </section>`;
   }
 
   function renderCard(card, turnIndex, cardIndex) {
@@ -717,7 +728,9 @@ const AssistantScreen = (() => {
     sendButton.hidden = busy;
     stopButton.hidden = !busy;
     sendButton.disabled = setupOpen || busy;
-    input.placeholder = !allowed ? '请先确认发送范围' : pendingPick ? '想接着问什么？' : '想聊哪笔开销？';
+    input.placeholder = !allowed ? '请先确认发送范围'
+      : pendingEvidence ? '想就这条账问什么？'
+      : pendingPick ? '想接着问什么？' : '想聊哪笔开销？';
     // 展开设置时整页可滚动，避免长地址或说明被裁掉。
     el('assistant').classList.toggle('setup-open', setupOpen);
   }
@@ -929,16 +942,21 @@ const AssistantScreen = (() => {
     const text = (question ?? el('asst-question').value).trim();
     if (!text) return;
     if (!currentId) ensureSession();
-    const result = JSON.parse(generated ? bridge.assistantSuggested(currentId, text) : bridge.assistantAsk(currentId, text));
+    // 勾选的证据只跟这一问走；失败时也一并清掉，避免用户以为下一问还会带上。
+    const evidence = pendingEvidence;
+    const result = JSON.parse(evidence
+      ? bridge.assistantAskWithEvidence(currentId, text, JSON.stringify(evidence))
+      : generated ? bridge.assistantSuggested(currentId, text) : bridge.assistantAsk(currentId, text));
     if (result.ok === false) {
       el('asst-question').value = '';
+      pendingEvidence = null;
       notify(result.error || '发送失败');
       return;
     }
     el('asst-question').value = '';
     busy = true;
     // 选中的卡行只服务接下来这一问，发出后不再指向更晚的问句。
-    pendingPick = null;
+    pendingPick = null; pendingEvidence = null;
     session = readSession(currentId);
     drawLog();
     drawComposer();
@@ -957,7 +975,7 @@ const AssistantScreen = (() => {
       return;
     }
     busy = true;
-    pendingPick = null;
+    pendingPick = null; pendingEvidence = null;
     session = readSession(currentId);
     drawLog();
     drawComposer();
@@ -1004,6 +1022,53 @@ const AssistantScreen = (() => {
     openRecord(Number(result.id), true, anchor, () => open());
   }
 
+  /**
+   * 按次证据：先选一笔，再勾要发送的字段。
+   * 只发送勾选项，只用于下一问；字段值仍由原生层从本机快照重新取。
+   */
+  function openEvidence(turn, cardIndex) {
+    const card = session?.turns?.[turn]?.cards?.[cardIndex];
+    const rows = card?.rows || [];
+    if (!rows.length) return notify('这条账单已变化，请重新查询');
+    const chooseRow = (index) => showEvidenceFields(turn, cardIndex, index);
+    if (rows.length === 1) return chooseRow(0);
+    showSheet('发哪一笔给模型解释？', `<p class="sheet-copy">只会发送你勾选的字段，仅用于下一问。</p>
+      <div class="asst-starters">${rows.map((row, index) => `<button type="button" data-evidence-row="${index}">
+        <i aria-hidden="true" class="fa-solid fa-receipt"></i>
+        <span>${escapeHtml(row.merchant || '未填写商户')} · ${escapeHtml(money(row.amount))}</span>
+        <i aria-hidden="true" class="fa-solid fa-chevron-right"></i></button>`).join('')}</div>`);
+    el('sheet').querySelectorAll('[data-evidence-row]').forEach((button) => {
+      button.onclick = () => chooseRow(Number(button.dataset.evidenceRow));
+    });
+  }
+
+  function showEvidenceFields(turn, cardIndex, rowIndex) {
+    const row = session?.turns?.[turn]?.cards?.[cardIndex]?.rows?.[rowIndex];
+    if (!row) return notify('这条账单已变化，请重新查询');
+    const fields = [
+      ['date', '日期', row.occurredAt > 0 ? day(row.occurredAt) : ''],
+      ['amount', '金额', typeof row.amount === 'number' ? money(row.amount) : ''],
+      ['category', '分类', row.category || ''],
+      ['merchant', '商户', row.merchant || ''],
+    ].filter(([, , value]) => value);
+    const address = snapshot?.baseUrl || '未配置发送地址';
+    showSheet('发送这条账单？', `<p class="sheet-copy">只发送你勾选的内容，仅用于下一问。接收地址：<strong class="asst-address">${escapeHtml(address)}</strong></p>
+      <div class="asst-evidence">${fields.map(([key, label, value]) => `<label class="asst-evidence-field">
+        <input type="checkbox" data-evidence-field="${key}" checked><span>${label}</span><strong>${escapeHtml(value)}</strong></label>`).join('')}</div>
+      <p class="muted small">备注、截图和账单编号不会发送。下一问发完即失效。</p>
+      <div class="sheet-actions"><button type="button" onclick="closeSheet()">取消</button>
+        <button type="button" class="primary" id="asst-evidence-send">记下这些字段</button></div>`);
+    el('asst-evidence-send').onclick = () => {
+      const picked = Array.from(el('sheet').querySelectorAll('[data-evidence-field]'))
+        .filter((input) => input.checked).map((input) => input.dataset.evidenceField);
+      if (!picked.length) return notify('请至少勾选一项');
+      pendingEvidence = { turn, card: cardIndex, row: rowIndex, fields: picked };
+      closeSheet();
+      el('asst-question').focus({preventScroll: true});
+      notify(`下一问会带上勾选的 ${picked.length} 项`);
+    };
+  }
+
   /** 失败轮重试：沿用旧问句，但按生成问句记来源，不能伪装成这一轮的手输。 */
   function retry(turnIndex) {
     if (busy) return;
@@ -1025,7 +1090,7 @@ const AssistantScreen = (() => {
     const created = JSON.parse(bridge.assistantNew());
     if (!created.ok) return;
     currentId = created.session.id;
-    pendingPick = null;
+    pendingPick = null; pendingEvidence = null;
     bridge.assistantShowSession(currentId);
     renderedTurns = 0;
     session = created.session;
@@ -1086,7 +1151,7 @@ const AssistantScreen = (() => {
       closeSheet();
       bridge.assistantDelete(currentId);
       currentId = null;
-      pendingPick = null;
+      pendingPick = null; pendingEvidence = null;
       readSnapshot();
       ensureSession();
       session = currentId ? readSession(currentId) : null;

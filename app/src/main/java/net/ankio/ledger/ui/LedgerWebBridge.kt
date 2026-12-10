@@ -1197,6 +1197,26 @@ class LedgerWebBridge(private val activity: MainActivity) {
         failure(error.message ?: "发送失败").toString()
     }
 
+    /**
+     * 带「本次勾选证据」的提问：只发送用户勾选的账单字段，且只作用于这一问。
+     * 字段值由原生层从本机快照重新取，页面只能指定下标和白名单内的字段名。
+     */
+    @JavascriptInterface
+    fun assistantAskWithEvidence(sessionId: String, question: String, evidence: String): String = try {
+        checkInput(question.length <= 1000, "问题过长")
+        val input = JSONObject(evidence)
+        val fields = input.optJSONArray("fields") ?: throw InvalidInput("请选择要发送的内容")
+        val picked = (0 until fields.length()).mapNotNull { fields.optString(it).takeIf(String::isNotBlank) }.toSet()
+        val error = app.assistant.askWithEvidence(
+            sessionId, question,
+            input.optInt("turn", -1), input.optInt("card", -1), input.optInt("row", -1), picked,
+        )
+        if (error == null) JSONObject().put("ok", true).toString()
+        else failure(error).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "发送失败").toString()
+    }
+
     /** 选中卡里的某一行，只绑定下一句问句；卡和行都用原始 cards/rows 下标。 */
     @JavascriptInterface
     fun assistantPick(sessionId: String, turn: Int, card: Int, row: Int): String = try {

@@ -51,6 +51,8 @@ class AssistantRuntime(
         onDelta: (String) -> Unit = {},
         /** 仅由本机输入栏在本轮原话授权有效时传入，卡片点击和历史回放始终不传。 */
         rawQuestion: String? = null,
+        /** 用户本次勾选允许发送的账单字段；只在这一问原样出站，不进入历史或下一问。 */
+        evidence: String? = null,
     ): AssistantResult {
         val intent = question.trim()
         // 文字处理不授权查账，先于历史继承处理；回复也明确说明本次没有查询。
@@ -354,7 +356,8 @@ class AssistantRuntime(
                 "\n本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。"
             val loop = AssistantLoop(
                 transport, baseUrl, apiKey, model, tools, declarations, redaction, MAX_LLM_CALLS, metric,
-                onDelta = onDelta, rawQuestion = rawQuestion, answerStyle = { if (canUseStyle) answerStyle() else "" },
+                onDelta = onDelta, rawQuestion = rawQuestion, evidenceText = evidence,
+                answerStyle = { if (canUseStyle) answerStyle() else "" },
                 completionFeedback = {
                     // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
                     val goals = buildList {

@@ -685,6 +685,9 @@ html[data-theme="dark"] .asst-session.active .asst-session-time{color:#cae2db}
 html[data-theme="dark"] .asst-badge{font-size:10.5px;color:#e4f6f2}
 html[data-theme="dark"] .asst-empty p{color:#e2eee6}
 html[data-theme="dark"] .asst-identity{color:#a5d7bd}
+html[data-theme="dark"] #sheet .asst-evidence-field{color:#e5eee8}
+html[data-theme="dark"] #sheet .asst-evidence-field+ .asst-evidence-field{border-top-color:rgba(255,255,255,.12)}
+html[data-theme="dark"] #sheet .asst-evidence-field span{color:#b2c1b6}
 html[data-theme="dark"] .asst-starters,html[data-theme="dark"] .asst-starters button+button{border-color:#39443e}
 html[data-theme="dark"] .asst-starters button{color:#e1e9e4;background:transparent}
 html[data-theme="dark"] .asst-starters i{color:#a4c5af}

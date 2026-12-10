@@ -146,6 +146,104 @@ class PhaseOneChatIntegrationTest {
         }
     }
 
+    /** 按次证据：只发勾选字段，且只作用于这一问；下一问不重发。 */
+    @Test fun selectedEvidenceSendsOnlyCheckedFieldsForOneTurn() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val oldVision = vision.config()
+        val oldConfig = assistant.settings.config()
+        val oldTransport = assistant.transport
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        val session = assistant.sessions.create("证据授权验收").getString("id")
+        val url = "https://evidence.invalid/v1"
+        try {
+            val at = at("2026-11-30")
+            val row = JSONObject().put("id", 1L).put("uid", "11111111-1111-4111-8111-111111111111")
+                .put("merchant", "合成茶馆甲").put("category", "餐饮").put("amount", 9000L)
+                .put("direction", "EXPENSE").put("occurredAt", at).put("state", "POSTED")
+            val card = JSONObject().put("kind", "list").put("sort", "amount").put("presentation", "inlineRecords")
+                .put("from", "2026-11-30").put("through", "2026-12-06")
+                .put("filters", JSONArray()).put("rows", JSONArray().put(row))
+            val index = assistant.sessions.startTurn(session, "上周哪类花得最多？")
+            assistant.sessions.finishTurn(session, index, JSONObject().put("question", "上周哪类花得最多？")
+                .put("state", "completed").put("status", "ok").put("explanation", "餐饮最多。")
+                .put("cards", JSONArray().put(card)).put("createdAt", System.currentTimeMillis()))
+            assistant.showSession(session)
+            vision.save(false, false, "custom", url, "test", 0, if (oldVision.hasApiKey) null else "synthetic-test-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests += JSONObject(body.toString())
+                    return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", JSONObject().put("content", "好。"))))
+                }
+            }
+            // 只勾日期和金额：商户与分类必须留在手机。
+            assertNull(assistant.askWithEvidence(session, "这笔为什么这么贵？", 0, 0, 0, setOf("date", "amount")))
+            waitForIdle(assistant)
+            val sent = requests.single().toString()
+            assertTrue(sent, sent.contains("2026-11-30"))
+            assertTrue(sent, sent.contains("90.00"))
+            assertFalse("未勾选的商户不能出站", sent.contains("合成茶馆甲"))
+            // 系统提示里本来就有分类示例词，只检查证据那条消息本身。
+            val messages = requests.single().getJSONArray("messages")
+            val evidence = (0 until messages.length()).map { messages.getJSONObject(it) }
+                .single { it.optString("role") == "user" && it.optString("content").contains("用户勾选允许发送的账单") }
+            val evidenceText = evidence.getString("content")
+            assertTrue(evidenceText, evidenceText.contains("日期 2026-11-30"))
+            assertTrue(evidenceText, evidenceText.contains("金额 90.00 元"))
+            assertFalse("未勾选的分类不能进证据", evidenceText.contains("分类"))
+            assertFalse("未勾选的商户不能进证据", evidenceText.contains("商户"))
+
+            // 下一问不带证据。
+            requests.clear()
+            assertNull(assistant.ask(session, "那上个月呢"))
+            waitForIdle(assistant)
+            val next = requests.single().toString()
+            assertFalse("证据只服务当问", next.contains("90.00"))
+            assertFalse(next.contains("合成茶馆甲"))
+
+            ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
+                val web = net.ankio.ledger.WebUiProbe(scenario)
+                web.ready()
+                web.run("go('assistant')")
+                web.await("document.querySelector('[data-evidence-turn]')")
+                web.run("document.querySelector('[data-evidence-turn]').click()")
+                web.await("document.getElementById('sheet').open && document.querySelector('[data-evidence-field=amount]')")
+                assertEquals("只给勾选的四项", "4", web.value("document.querySelectorAll('[data-evidence-field]').length"))
+                if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") != "true") return@use
+                val dark = InstrumentationRegistry.getArguments().getString("darkChat") == "true"
+                web.run("document.documentElement.dataset.theme='${if (dark) "dark" else "light"}'")
+                android.os.SystemClock.sleep(650)
+                web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
+                web.await("window.phaseOnePaint")
+                val copied = java.util.concurrent.CountDownLatch(1)
+                var status = -1
+                lateinit var bitmap: android.graphics.Bitmap
+                scenario.onActivity { activity ->
+                    val view = activity.window.decorView
+                    bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                    android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
+                        android.os.Handler(android.os.Looper.getMainLooper()))
+                }
+                try {
+                    assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(android.view.PixelCopy.SUCCESS, status)
+                    java.io.File(app.getExternalFilesDir(null), "phase-one-evidence.png").outputStream().use {
+                        assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally { bitmap.recycle() }
+            }
+        } finally {
+            assistant.cancel(); assistant.transport = oldTransport
+            assistant.sessions.delete(session)
+            vision.save(oldVision.enabled, oldVision.consent, oldVision.provider, oldVision.baseUrl, oldVision.model, oldVision.retries, null)
+            if (!oldVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(oldConfig.enabled, oldConfig.chatConsent, oldConfig.model, oldConfig.consentBaseUrl,
+                oldConfig.summaryConsent, oldConfig.rawQuestionConsent)
+        }
+    }
+
     @Test fun typedRankingDrillAndPeriodSwitchStayBoundToDisplayedRows() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
         val assistant = app.assistant

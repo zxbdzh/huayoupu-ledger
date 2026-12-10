@@ -107,16 +107,16 @@ class AssistantRedaction : AutoCloseable {
 
     /**
      * 只处理动态消息；system 人设与静态工具声明不是用户数据。
-     * [rawIndex] 是用户本轮明确同意原样发送的那一条 user 消息：按位置指定（不比较文本猜测来源），
-     * 只有它会跳过遮盖，其余消息照常遮盖。
+     * [rawIndexes] 是用户本轮明确同意原样发送的 user 消息：按位置指定（不比较文本猜测来源），
+     * 只有它们会跳过遮盖，其余消息照常遮盖。
      */
-    fun protect(body: JSONObject, rawIndex: Int? = null): JSONObject {
+    fun protect(body: JSONObject, rawIndexes: Set<Int> = emptySet()): JSONObject {
         val copy = JSONObject(body.toString())
         val messages = copy.getJSONArray("messages")
         val callIds = mutableMapOf<String, ArrayDeque<String>>()
         var nextCallId = 0
         for (index in 0 until messages.length()) {
-            if (index == rawIndex) continue
+            if (index in rawIndexes) continue
             val message = messages.getJSONObject(index)
             when (message.getString("role")) {
                 "system" -> continue

@@ -38,6 +38,8 @@ internal class AssistantLoop(
      * 不并入 prompt、不写进历史或工具结果，也不靠比较文本猜测来源。
      */
     private val rawQuestion: String? = null,
+    /** 用户本次勾选允许发送的账单字段；同样只在这一问里原样出现。 */
+    private val evidenceText: String? = null,
     private val answerStyle: () -> String = { "" },
 ) {
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
@@ -47,11 +49,14 @@ internal class AssistantLoop(
             .put(JSONObject().put("role", "system").put("content", system))
         // 只有原话的一轮不再补一条空 user 消息，避免服务端把空内容当成坏请求。
         if (prompt.isNotBlank()) messages.put(JSONObject().put("role", "user").put("content", prompt))
-        // 原话按位置标记：只跳过这一条的遮盖，上下文、工具结果与模型回放照常受保护。
-        val rawIndex = rawQuestion?.takeIf(String::isNotBlank)?.let {
-            messages.put(JSONObject().put("role", "user").put("content", it))
-            messages.length() - 1
-        }
+        // 原话和本次勾选的证据都按位置标记：只跳过这两条，上下文、工具结果与模型回放照常受保护。
+        val rawIndexes = listOfNotNull(rawQuestion, evidenceText)
+            .filter(String::isNotBlank)
+            .map { text ->
+                messages.put(JSONObject().put("role", "user").put("content", text))
+                messages.length() - 1
+            }
+            .toSet()
         var rounds = 0
         var feedbackSent = false
         val trace = JSONArray()
@@ -59,7 +64,7 @@ internal class AssistantLoop(
             rounds++
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val reply = try {
-                transport.readReply(endpoint, apiKey, true, declarations, { stream -> body(messages, stream, rawIndex) }, onDelta)
+                transport.readReply(endpoint, apiKey, true, declarations, { stream -> body(messages, stream, rawIndexes) }, onDelta)
             } catch (error: AssistantReplyException) {
                 return LoopOutcome("", error.message, tools = trace)
             } catch (_: AssistantServiceException) {
@@ -110,7 +115,7 @@ internal class AssistantLoop(
         return LoopOutcome("", "查询步骤太多，换个更具体的问法试试", tools = trace)
     }
 
-    private fun body(messages: JSONArray, stream: Boolean, rawIndex: Int?): JSONObject {
+    private fun body(messages: JSONArray, stream: Boolean, rawIndexes: Set<Int>): JSONObject {
         val body = JSONObject().put("model", model).put("temperature", 0).put("messages", messages)
         if (declarations.isNotEmpty()) {
             body.put("tools", JSONArray().apply {
@@ -120,7 +125,7 @@ internal class AssistantLoop(
             })
         }
         body.put("stream", stream)
-        val protected = redaction.protect(body, rawIndex)
+        val protected = redaction.protect(body, rawIndexes)
         // 回答风格只在查询工具确实带回结果后发送，重试时重新读取开关。
         if ((0 until messages.length()).any { messages.getJSONObject(it).optString("role") == "tool" }) {
             val style = when (answerStyle()) {

@@ -66,6 +66,42 @@ class AssistantController(private val app: LedgerApp) {
         return saved
     }
 
+    /**
+     * 用户勾选一条账单的部分字段后提问。字段值一律从本机快照重新取，
+     * 不信任页面传回的内容；只允许日期、金额、分类、商户四项，且只作用于这一问。
+     */
+    @Synchronized fun askWithEvidence(
+        sessionId: String,
+        question: String,
+        turn: Int,
+        card: Int,
+        row: Int,
+        fields: Set<String>,
+    ): String? {
+        val session = sessions.load(sessionId) ?: return "会话不存在"
+        val snapshot = AssistantReferences.snapshotRow(session, turn, card, row)
+            ?: return "这条账单已变化，请重新查询"
+        val picked = fields.filter { it in EVIDENCE_FIELDS }.toSet()
+        if (picked.isEmpty()) return "请至少勾选一项要发送的内容"
+        val parts = buildList {
+            if ("date" in picked) {
+                val at = snapshot.optLong("occurredAt", 0L)
+                if (at > 0) add("日期 " + java.time.Instant.ofEpochMilli(at)
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString())
+            }
+            if ("amount" in picked) (snapshot.opt("amount") as? Number)?.let { add("金额 ${centsText(it.toLong())} 元") }
+            if ("category" in picked) snapshot.optString("category").takeIf(String::isNotBlank)?.let { add("分类 $it") }
+            if ("merchant" in picked) snapshot.optString("merchant").takeIf(String::isNotBlank)?.let { add("商户 $it") }
+        }
+        if (parts.isEmpty()) return "这条账单没有可发送的内容"
+        return ask(sessionId, question, generated = true, evidence = "用户勾选允许发送的账单：${parts.joinToString("；")}。")
+    }
+
+    private fun centsText(cents: Long): String {
+        val absolute = kotlin.math.abs(cents)
+        return "${if (cents < 0) "−" else ""}%d.%02d".format(absolute / 100, absolute % 100)
+    }
+
     private fun clearHabitOffer() {
         habitRequest++
         habitOffer = null
@@ -87,7 +123,7 @@ class AssistantController(private val app: LedgerApp) {
     }
 
     /** 启动一轮；返回错误文案表示未能开始。[selection] 用于澄清后继续原查询。 */
-    @Synchronized fun ask(sessionId: String, question: String, selection: JSONObject? = null, generated: Boolean = false): String? {
+    @Synchronized fun ask(sessionId: String, question: String, selection: JSONObject? = null, generated: Boolean = false, evidence: String? = null): String? {
         val text = question.trim()
         if (text.isEmpty()) return "请输入问题"
         if (text.length > MAX_QUESTION) return "问题过长"
@@ -166,6 +202,7 @@ class AssistantController(private val app: LedgerApp) {
                     AssistantResult(referenced.getString("status"), referenced.optString("explanation"))
                 } else runtime.run(
                     rawQuestion = raw,
+                    evidence = evidence,
                     baseUrl = service.baseUrl,
                     apiKey = apiKey,
                     model = config.model,
@@ -448,6 +485,8 @@ class AssistantController(private val app: LedgerApp) {
 
     private companion object {
         const val MAX_QUESTION = 500
+        /** 按次证据只允许这四项；备注、截图、账单编号始终留在手机。 */
+        val EVIDENCE_FIELDS = setOf("date", "amount", "category", "merchant")
         val HABIT_CHOICES = listOf("记住商户", "这次不记")
         val REMEMBERED_MERCHANTS = Regex("(?:查看|列出)?(?:你)?(?:已经|已)?记住的商户(?:有哪些|是什么)?|你记住了哪些商户")
     }

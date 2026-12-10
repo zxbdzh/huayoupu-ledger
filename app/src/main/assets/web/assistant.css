@@ -94,6 +94,15 @@
 .asst-log{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:22px;padding:4px 0 10px}
 /* 起点只展示确实能问的问题；窄屏与大字号下允许每行自然增高。 */
 .asst-empty{display:grid;gap:16px;align-content:center;align-self:stretch;margin:auto 0;padding:18px 4px 30px}
+/* 按次证据：逐字段确认，勾选才会发送。宿主弹层会给 label 套整行样式，这里显式收回。 */
+.asst-evidence{display:grid;gap:2px;margin:6px 0}
+#sheet .asst-evidence-field{display:flex;align-items:center;gap:10px;width:100%;
+  min-height:48px;margin:0;padding:6px 2px;font-size:14px;color:#26332c;text-align:start}
+#sheet .asst-evidence-field+ .asst-evidence-field{border-top:1px solid #e7ece9}
+#sheet .asst-evidence-field input{flex:none;width:18px;height:18px;margin:0;padding:0;accent-color:#16866c}
+#sheet .asst-evidence-field span{flex:none;min-width:2.6em;color:#5b6470}
+#sheet .asst-evidence-field strong{flex:1 1 auto;min-width:0;font-weight:600;overflow-wrap:anywhere}
+
 .asst-identity{display:inline-flex;align-items:center;align-self:flex-start;gap:8px;color:#315f50;font-size:14px;font-weight:600;line-height:1.3}
 .asst-identity img{display:block;width:28px;height:28px;flex:none;border-radius:50%}
 .asst-empty .asst-identity{gap:12px;font-size:17px}

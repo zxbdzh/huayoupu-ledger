@@ -55,13 +55,18 @@ internal object AssistantHistory {
             question(turns.optJSONObject(i), destination)?.let { i to it }
         }
         if (pending.isEmpty() || pending.sumOf { it.second.length } <= minChars) return null
-        val batch = pending.take(maxOf(1, pending.size / 2))
+        var end = start
         val hints = AssistantRedaction().use { redaction -> buildString {
-            summary(session, destination)?.let { appendLine(safeHint(redaction, it)) }
-            batch.forEach { (_, text) -> appendLine(safeHint(redaction, text)) }
+            summary(session, destination)?.let { appendLine(safeHint(redaction, it).take(600)) }
+            for ((index, text) in pending.take(maxOf(1, pending.size / 2))) {
+                val hint = safeHint(redaction, text).take(CHAR_BUDGET / 2)
+                if (length + hint.length + 1 > CHAR_BUDGET) break
+                appendLine(hint)
+                end = index + 1
+            }
         } }
-        // 索引按原始回合计数；其他服务商、卡片动作和中断轮次可能夹在中间。
-        return Batch(start, batch.last().first + 1, hints)
+        // 只推进实际纳入本次请求的回合。其他目的地与按钮产生的旧问均不占出站预算。
+        return Batch(start, end, hints)
     }
 
     fun sanitizeSummary(text: String): String = AssistantRedaction().use { safeHint(it, text.take(600)) }

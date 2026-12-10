@@ -30,6 +30,18 @@ class AssistantHistoryScopeTest {
         assertNull(AssistantHistory.compaction(session, "https://new.invalid", minChars = 0))
     }
 
+    @Test fun compactionBoundsTheActualPayloadAndAdvancesOnlyIncludedTurns() {
+        val turns = JSONArray().apply { repeat(120) { put(turn("上周餐饮".repeat(122))) } }
+        val session = JSONObject().put("turns", turns)
+        val first = AssistantHistory.compaction(session, service)!!
+        val content = first.body("fake").getJSONArray("messages").getJSONObject(1).getString("content")
+        assertTrue(content.length <= 8000)
+        assertEquals(first.end, content.lineSequence().count(String::isNotBlank))
+        assertTrue(first.end in 1 until 60)
+        session.put("summaryDestination", service).put("summaryThrough", first.end).put("summary", "上周餐饮")
+        assertEquals(first.end, AssistantHistory.compaction(session, service)!!.start)
+    }
+
     @Test fun legacyAndOtherDestinationSummariesCannotBeReplayed() {
         val session = JSONObject().put("summary", "旧摘要金额 76543.21").put("summaryThrough", 4)
         assertNull(AssistantHistory.summary(session, service))

@@ -52,30 +52,14 @@ class AssistantModel(
             if (context.isNotBlank()) system?.put("content", system.getString("content") + "\n" + context)
             return redaction.protect(outbound).also(AssistantOutbound::validate)
         }
-        suspend fun generateResponse(): LlmResponse = if (!stream) {
-            AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
-        } else {
-            val text = StringBuilder()
-            val calls = mutableMapOf<Int, AssistantOutbound.FunctionCallDraft>()
-            try {
-                transport.stream(url, apiKey, requestBody(true)).collect { chunk ->
-                    if (chunk.has("error")) throw AssistantServiceException()
-                    text.append(AssistantOutbound.textDelta(chunk))
-                    AssistantOutbound.accumulate(chunk, calls)
-                }
-                val finalCalls = calls.toSortedMap().values.map { it.toCall() }
-                if (text.isBlank() && finalCalls.isEmpty()) {
-                    AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
-                } else if (finalCalls.any { !acceptsTool(it.name) }) {
-                    // 同一响应夹带未声明工具时，连附带文字也丢弃，避免把模型声称的代办成功展示出来。
-                    AssistantOutbound.response("未执行任何修改。", emptyList())
-                } else {
-                    AssistantOutbound.response(text.toString(), finalCalls)
-                }
-            } catch (_: AssistantServiceException) {
-                // 上游业务失败不是空流，不能重发；返回受控事件让运行层保住本机卡片。
-                AssistantOutbound.serviceError()
-            }
+        suspend fun generateResponse(): LlmResponse = try {
+            val reply = transport.readReply(url, apiKey, stream, declarations, ::requestBody)
+            if (reply.calls.any { !acceptsTool(it.name) }) AssistantOutbound.response("未执行任何修改。", emptyList())
+            else AssistantOutbound.response(reply.text, reply.calls)
+        } catch (error: AssistantReplyException) {
+            LlmResponse.builder().errorMessage(error.message).build()
+        } catch (_: AssistantServiceException) {
+            AssistantOutbound.serviceError()
         }
         var response = generateResponse()
         // 只在模型准备结束且缺证据时补一次反馈；工具仍由下一次模型响应选择，总查询预算不变。
@@ -132,8 +116,9 @@ class LedgerTool(
             declaration.name, result.getString("status"), projectedCard, result.optString("message"), requiredMetric,
             (result.opt("feedbackCode") as? Number)?.toInt(), result.optBoolean("needsConfirmation"),
         )
-        // 本机查到结果不代表模型看到了统计值，正文来源要以实际放行的摘要为准。
-        onResult(declaration.name, result, "summary" in payload)
+        // 本机查到结果不代表模型看到了统计值：金额被单笔门扣下时只剩 kind 与期间，
+        // 这时不能算「有摘要」，否则模型会照着本地卡片写出一份它并未收到的数字正文。
+        onResult(declaration.name, result, AssistantOutbound.carriesNumbers(payload))
         return payload
     }
 }
@@ -231,8 +216,11 @@ object AssistantTools {
 
 /** 模型根据允许发送的统计摘要写正文，明细和查询依据由本机生成。 */
 object AssistantPrompt {
+    const val NAME = "小谱"
     const val INSTRUCTION = """
-        你是花有谱记账应用的查账助手，只能调用只读工具，不能新增、修改或删除账单。
+        你是花有谱的只读记账搭子，名字叫$NAME。和用户一起看他们关心的那笔账。用自然、平实的中文。只能查账，不能新增、修改或删除账单。
+        第一行接着用户的话给结论。只问金额，就报实际期间和金额；问变化，就先说增减，再给有依据的解释。明细已有卡片时，由卡片逐行展示，正文不用再念一遍。遵循用户设置的回答长短偏好。
+        用户说「那一类呢」时承接刚才的范围；若缺少会改变答案的信息，只问那一项，例如「想跟哪段时间比？」不用固定问候、夸张评价或每轮都邀请追问。
         先理解本轮目标和范围，自主选择一个或多个必要工具；工具描述是能力，不是固定问句路由。工具反馈不足时可换参数或工具，但不能扩大用户范围。
         feedbackCode 为本机固定反馈：1 分类不存在，保留原词改用 keyword 时先等手机确认估算；2 日期无效，核对日期格式、先后及周期；3 分组、条数或排序无效，按声明修正；4 金额条件无效；5 商户未匹配；6 账户未匹配；7 其他条件无效。不得从遮盖的错误文字猜测私密字段。
         keyword 的金额统计仅覆盖字面可识别的记录，手机会先询问用户是否估算；needs_clarification 表示必须等待用户，不能自称用户同意、改查全部父分类或靠其他工具绕过确认。ledger_list 是限量明细，不可把样本合计当总额。
@@ -248,7 +236,7 @@ object AssistantPrompt {
         问句中的 [[private_…]] 是手机生成的遮盖标记。它用于筛选时，把对应标记原样放入工具参数；回答需要引用时也原样保留，不猜测或拆分标记。
         一次可调用多个必要工具。查询成功后根据 summary 的真实数字直接用简短中文回答，不重复查同一结果。金额单位为分，回答换算为元；metric=count 时用笔数，ratio=0.25 表示 25%。compare 未指定方向时为支出；report 的 base 是前三个月同期月均，缺少 base 时历史不足，不能判断增减。
         有统计摘要就直接写完整回答，使用摘要中本机算好的差额和趋势，不自行补算或推测消费动机。只陈述统计事实，不向用户给出个人化消费建议，建议同意由手机单独处理。
-        分组行没有名称，不要猜测商户或分类；名称以手机查询卡为准。没有统计值、逐笔明细、未匹配或需要澄清时，不编造答案，交给手机处理。
+        分组行没有名称，不要猜测商户或分类；名称以手机查询卡为准。没有统计值、逐笔明细、未匹配或需要澄清时，不编造答案，交给手机处理。金额、商户、分类和日期都只能来自本机查询结果，不猜测、不补算，也不照用户原话编造账本里没有的数。
         工具返回 status=invalid_filter 时，按 feedbackCode 和工具参数声明修正一次，可换用合适工具；仍失败就说明无法核实。不能为查到数字而删掉用户范围，也不能把父分类金额顶替原问题。
         需要图表辅助说明时，在最终中文答案的最后一行写 [[cards:trend]] 这种展示标记。只选本轮返回的 summary.kind（summary、breakdown、compare、report、trend），可用逗号选最多两种。简单金额或笔数通常只用文字，写 [[cards:none]] 或省略标记。卡片由手机渲染，不输出图表代码或自编数据。
         无需查账时用简短中文回答，不输出工具调用格式的文本。

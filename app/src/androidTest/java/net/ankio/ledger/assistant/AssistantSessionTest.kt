@@ -117,15 +117,31 @@ class AssistantSessionTest {
             val legacy = assistant.config()
             assertTrue(legacy.chatConsent)
             assertFalse(legacy.summaryConsent)
+            // 旧设置没有原话授权，读取时按未同意处理。
+            assertFalse(legacy.rawQuestionConsent)
             assertFalse(assistant.allows(legacy, address, "synthetic-key"))
 
+            // 旧参数只同意摘要：缺少原话授权仍然不能发送。
             assistant.save(true, true, "text-model", address, summaryConsent = true)
+            val summaryOnly = assistant.config()
+            assertTrue(summaryOnly.summaryConsent)
+            assertFalse(summaryOnly.rawQuestionConsent)
+            assertFalse(assistant.allows(summaryOnly, address, "synthetic-key"))
+
+            assistant.save(true, true, "text-model", address, summaryConsent = true, rawQuestionConsent = true)
             val approved = assistant.config()
             assertTrue(assistant.allows(approved, address, "synthetic-key"))
             assertFalse(assistant.allows(approved, "https://new.example.invalid/v1", "synthetic-key"))
             assertFalse(assistant.allows(approved, address, null))
+
+            // 换地址撤销三项授权，换回原地址也要重新同意。
+            assistant.clearConsent()
+            val cleared = assistant.config()
+            assertFalse(cleared.chatConsent || cleared.summaryConsent || cleared.rawQuestionConsent)
+            assertFalse(assistant.allows(cleared, address, "synthetic-key"))
         } finally {
-            assistant.save(saved.enabled, saved.chatConsent, saved.model, saved.consentBaseUrl, saved.summaryConsent)
+            assistant.save(saved.enabled, saved.chatConsent, saved.model, saved.consentBaseUrl, saved.summaryConsent,
+                saved.rawQuestionConsent)
         }
     }
 
@@ -148,14 +164,18 @@ class AssistantSessionTest {
                 web.await("!document.getElementById('asst-setup').hidden")
                 assertEquals("true", web.value("document.getElementById('asst-consent').checked"))
                 assertEquals("false", web.value("document.getElementById('asst-summary-consent').checked"))
+                // 旧配置没有原话授权，页面必须显示为未勾选。
+                assertEquals("false", web.value("document.getElementById('asst-raw-consent').checked"))
                 assertEquals("true", web.value("document.getElementById('asst-question').disabled"))
                 assertTrue(web.text("document.getElementById('asst-service-address').textContent").contains(oldAddress))
                 val disclosure = web.text("document.getElementById('asst-disclosure').textContent")
                 assertTrue(disclosure.contains("匿名分组"))
                 assertTrue(disclosure.contains("逐笔记录"))
+                assertTrue(disclosure.contains("问题原文") && disclosure.contains("名称和金额"))
                 web.run("document.getElementById('asst-save').click()")
-                // 未完整授权也要允许保存，撤销才会生效；缺少摘要授权仍禁止实际发送。
+                // 未完整授权也要允许保存，撤销才会生效；缺少摘要或原话授权仍禁止实际发送。
                 assertFalse(assistant.config().summaryConsent)
+                assertFalse(assistant.config().rawQuestionConsent)
                 assertFalse(assistant.allows(vision))
                 assertEquals("true", web.value("document.getElementById('asst-question').disabled"))
 
@@ -169,27 +189,31 @@ class AssistantSessionTest {
                 web.run("document.getElementById('asst-save').click()")
                 assertTrue(web.text("document.getElementById('asst-test-result').textContent").contains("服务地址已变更"))
                 assertTrue(web.text("document.getElementById('asst-service-address').textContent").contains(newAddress))
-                assertEquals("false", web.value("document.getElementById('asst-consent').checked || document.getElementById('asst-summary-consent').checked"))
+                assertEquals("false", web.value("document.getElementById('asst-consent').checked || document.getElementById('asst-summary-consent').checked || document.getElementById('asst-raw-consent').checked"))
                 assertFalse(assistant.allows(vision))
 
                 web.run("document.getElementById('asst-consent').checked=true;" +
-                    "document.getElementById('asst-summary-consent').checked=true;document.getElementById('asst-save').click()")
+                    "document.getElementById('asst-summary-consent').checked=true;" +
+                    "document.getElementById('asst-raw-consent').checked=true;document.getElementById('asst-save').click()")
                 web.await("document.getElementById('asst-setup').hidden && !document.getElementById('asst-question').disabled")
                 assertEquals(newAddress, assistant.config().consentBaseUrl)
                 assertTrue(assistant.config().summaryConsent)
+                assertTrue(assistant.config().rawQuestionConsent)
 
                 web.run("document.getElementById('asst-settings').click()")
                 web.await("!document.getElementById('asst-setup').hidden")
                 changeAddress(oldAddress)
                 changeAddress(newAddress)
                 assertFalse(assistant.allows(vision))
+                // 换域撤销包含原话授权，不能沿用上一地址的同意。
+                assertFalse(assistant.config().rawQuestionConsent)
             }
         } finally {
             vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl,
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
-                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent, savedAssistant.rawQuestionConsent)
         }
     }
 
@@ -224,7 +248,7 @@ class AssistantSessionTest {
         try {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, if (savedVision.hasApiKey) null else "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.transport = object : AssistantTransport {
                 override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
                     requests++
@@ -270,7 +294,7 @@ class AssistantSessionTest {
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
-                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent, savedAssistant.rawQuestionConsent)
         }
     }
 
@@ -305,7 +329,7 @@ class AssistantSessionTest {
         try {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.transport = object : AssistantTransport {
                 override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
                     started.countDown()
@@ -339,7 +363,7 @@ class AssistantSessionTest {
             // 只清理本测试写入的合成密钥；应用内已有真实模型配置时必须保留。
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
-                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent, savedSettings.rawQuestionConsent)
         }
     }
 
@@ -365,7 +389,7 @@ class AssistantSessionTest {
         try {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.transport = object : AssistantTransport {
                 override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
                     requests.incrementAndGet()
@@ -402,7 +426,7 @@ class AssistantSessionTest {
             // 只清理本测试写入的合成密钥；应用内已有真实模型配置时必须保留。
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
-                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent, savedSettings.rawQuestionConsent)
         }
     }
 
@@ -465,7 +489,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -525,7 +549,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -569,7 +593,7 @@ class AssistantSessionTest {
                 val question = "${month} 月餐饮和外卖花了多少，跟预算比呢？".repeat(12)
                 val index = assistant.sessions.startTurn(session, question)
                 assistant.sessions.finishTurn(session, index, JSONObject()
-                    .put("question", question)
+                    .put("question", question).put("source", "typed").put("destination", vision.config().baseUrl)
                     .put("state", "completed").put("status", "ok").put("explanation", "ok")
                     .put("cards", org.json.JSONArray()).put("createdAt", System.currentTimeMillis()))
             }
@@ -595,7 +619,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -651,7 +675,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -707,7 +731,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -763,7 +787,7 @@ class AssistantSessionTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -804,7 +828,7 @@ class AssistantSessionTest {
             seed(9000, "合成未知餐饮")
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.transport = object : AssistantTransport {
                 override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
                     requests++
@@ -876,7 +900,7 @@ class AssistantSessionTest {
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
-                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent, savedSettings.rawQuestionConsent)
         }
     }
 
@@ -927,7 +951,7 @@ class AssistantSessionTest {
             seed(2500, "合成外卖上月", salary, date = from.minusDays(1))
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.showSession(sessionId)
             val filters = JSONObject().put("direction", "expense").put("category", "餐饮")
                 .put("account", salary.name).put("amountMin", 1000).put("amountMax", 4000)
@@ -1000,7 +1024,7 @@ class AssistantSessionTest {
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedSettings.enabled, savedSettings.chatConsent, savedSettings.model,
-                savedSettings.consentBaseUrl, savedSettings.summaryConsent)
+                savedSettings.consentBaseUrl, savedSettings.summaryConsent, savedSettings.rawQuestionConsent)
         }
     }
 
@@ -1045,7 +1069,7 @@ class AssistantSessionTest {
             if (baseThrough < lastMonthEnd) seed(lastMonthEnd, 9000, first)
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, if (savedVision.hasApiKey) null else "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             assistant.transport = object : AssistantTransport {
                 override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
                     val messages = body.getJSONArray("messages")
@@ -1085,7 +1109,7 @@ class AssistantSessionTest {
             vision.save(savedVision.enabled, savedVision.consent, savedVision.provider, savedVision.baseUrl, savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
-                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent, savedAssistant.rawQuestionConsent)
         }
     }
 
@@ -1100,7 +1124,7 @@ class AssistantSessionTest {
             assertNotNull(error)
             assertTrue(error!!.contains("开启账本助手"))
         } finally {
-            assistant.save(saved.enabled, saved.chatConsent, saved.model, saved.consentBaseUrl, saved.summaryConsent)
+            assistant.save(saved.enabled, saved.chatConsent, saved.model, saved.consentBaseUrl, saved.summaryConsent, saved.rawQuestionConsent)
         }
     }
 }

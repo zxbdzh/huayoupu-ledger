@@ -1204,6 +1204,8 @@ class LedgerWebBridge(private val activity: MainActivity) {
         put("enabled", config.enabled)
         put("chatConsent", sameAddress && config.chatConsent)
         put("summaryConsent", sameAddress && config.summaryConsent)
+        // 原话发送单独授权；换地址后同样视为未同意，页面需要重新勾选。
+        put("rawQuestionConsent", sameAddress && config.rawQuestionConsent)
         put("model", config.model)
         put("consentBaseUrl", config.consentBaseUrl)
         put("baseUrl", service.baseUrl)
@@ -1278,6 +1280,65 @@ class LedgerWebBridge(private val activity: MainActivity) {
         failure(error.message ?: "发送失败").toString()
     }
 
+    /**
+     * 固定例句、卡片按钮和重试生成的问句：不能记成这一轮用户手输的原文。
+     * 页面只有输入框发送才走 [assistantAsk]。
+     */
+    @JavascriptInterface
+    fun assistantSuggested(sessionId: String, question: String): String = try {
+        checkInput(question.length <= 1000, "问题过长")
+        val error = app.assistant.ask(sessionId, question, generated = true)
+        if (error == null) JSONObject().put("ok", true).toString()
+        else failure(error).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "发送失败").toString()
+    }
+
+    /**
+     * 带「本次勾选证据」的提问：只发送用户勾选的账单字段，且只作用于这一问。
+     * 字段值由原生层从本机快照重新取，页面只能指定下标和白名单内的字段名。
+     */
+    @JavascriptInterface
+    fun assistantAskWithEvidence(sessionId: String, question: String, evidence: String): String = try {
+        checkInput(question.length <= 1000, "问题过长")
+        val input = JSONObject(evidence)
+        val fields = input.optJSONArray("fields") ?: throw InvalidInput("请选择要发送的内容")
+        val picked = (0 until fields.length()).mapNotNull { fields.optString(it).takeIf(String::isNotBlank) }.toSet()
+        val error = app.assistant.askWithEvidence(
+            sessionId, question,
+            input.optInt("turn", -1), input.optInt("card", -1), input.optInt("row", -1), picked,
+        )
+        if (error == null) JSONObject().put("ok", true).toString()
+        else failure(error).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "发送失败").toString()
+    }
+
+    /** 选中卡里的某一行，只绑定下一句问句；卡和行都用原始 cards/rows 下标。 */
+    @JavascriptInterface
+    fun assistantPick(sessionId: String, turn: Int, card: Int, row: Int): String = try {
+        checkInput(turn >= 0 && card >= 0 && row >= 0, "选择内容无效")
+        val error = app.assistant.pick(sessionId, turn, card, row)
+        if (error == null) JSONObject().put("ok", true).toString()
+        else failure(error).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "选择失败").toString()
+    }
+
+    /** 旧卡行对应的原账单；由原生层重新核对这一行仍指向同一笔，已变化时不返回 id。 */
+    @JavascriptInterface
+    fun assistantOpenRow(sessionId: String, turn: Int, card: Int, row: Int): String = try {
+        checkInput(turn >= 0 && card >= 0 && row >= 0, "行内容无效")
+        val id = app.assistant.recordForRow(sessionId, turn, card, row)
+        if (id == null) failure("这笔账单已变化，请重新查询").toString()
+        else {
+            checkInput(id in 1..MAX_SAFE_INTEGER, "账单编号无效")
+            JSONObject().put("ok", true).put("id", id).toString()
+        }
+    } catch (error: Exception) {
+        failure(error.message ?: "账单已变化，无法打开").toString()
+    }
+
     @JavascriptInterface
     fun assistantChoose(sessionId: String, field: String, value: String, turnIndex: Int): String = try {
         checkInput(value.length <= 100 && turnIndex >= 0, "选择内容无效")
@@ -1335,19 +1396,22 @@ class LedgerWebBridge(private val activity: MainActivity) {
         val enabled = input.optBoolean("enabled", false)
         val consent = input.opt("chatConsent") == true
         val summaryConsent = input.opt("summaryConsent") == true
+        // 原话授权是单独承诺：旧配置没有这一项时按未同意处理，必须重新勾选。
+        val rawQuestionConsent = input.opt("rawQuestionConsent") == true
         val model = input.optString("model", "").trim()
         val shared = app.visionSettings
         val saved = synchronized(shared) {
             val baseUrl = shared.config().baseUrl
             // 页面只提交渲染时看到的地址；服务变动后不能把旧勾选写到新地址。
             if (input.opt("baseUrl") != baseUrl) return@synchronized false
-            // 撤销任一授权也必须可保存；只有两项都同意、准备启用发送时才校验服务配置。
-            if (enabled && consent && summaryConsent) {
+            // 撤销任一授权也必须可保存；三项都同意、准备启用发送时才校验服务配置。
+            if (enabled && consent && summaryConsent && rawQuestionConsent) {
                 checkInput(baseUrl.isNotBlank(), "请先在 AI 设置中填写服务地址")
                 checkInput(shared.apiKey() != null, "请先在 AI 设置中填写 API Key")
                 checkInput(model.isNotBlank(), "请填写助手使用的文本模型")
             }
-            app.assistant.settings.save(enabled, consent, model, baseUrl, summaryConsent = summaryConsent)
+            app.assistant.settings.save(enabled, consent, model, baseUrl,
+                summaryConsent = summaryConsent, rawQuestionConsent = rawQuestionConsent)
             true
         }
         if (saved) {

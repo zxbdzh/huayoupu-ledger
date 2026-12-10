@@ -66,7 +66,7 @@ class AssistantReportUiTest {
                 .put("cards", JSONArray().put(query.getJSONObject("card"))))
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "vision-test", 0, "synthetic-test-key")
-            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.await("window.LedgerUI && document.readyState === 'complete'", 45_000)
@@ -114,7 +114,7 @@ class AssistantReportUiTest {
                 priorVision.model, priorVision.retries, null)
             vision.clearApiKey()
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 
@@ -166,7 +166,7 @@ class AssistantReportUiTest {
             }
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, "synthetic-test-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.ready()
@@ -254,7 +254,7 @@ class AssistantReportUiTest {
                 priorVision.model, priorVision.retries, null)
             vision.clearApiKey()
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
             app.changed()
         }
     }
@@ -329,7 +329,7 @@ class AssistantReportUiTest {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "vision-test", 0,
                 if (wroteSyntheticKey) "synthetic-test-key" else null)
-            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.await("window.LedgerUI && document.readyState === 'complete' && document.querySelector('#month h1')", 45_000)
@@ -433,7 +433,7 @@ class AssistantReportUiTest {
                 priorVision.model, priorVision.retries, null)
             if (wroteSyntheticKey) vision.clearApiKey()
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent, rawQuestionConsent = priorAssistant.rawQuestionConsent)
             app.changed()
         }
     }
@@ -474,7 +474,7 @@ class AssistantReportUiTest {
             }
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "test", 0, if (savedVision.hasApiKey) null else "synthetic-key")
-            assistant.settings.save(true, true, "test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.ready()
@@ -512,7 +512,7 @@ class AssistantReportUiTest {
                 savedVision.model, savedVision.retries, null)
             if (!savedVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(savedAssistant.enabled, savedAssistant.chatConsent, savedAssistant.model,
-                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent)
+                savedAssistant.consentBaseUrl, savedAssistant.summaryConsent, savedAssistant.rawQuestionConsent)
             app.changed()
         }
     }
@@ -565,7 +565,7 @@ class AssistantReportUiTest {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "vision-test", 0,
                 if (wroteSyntheticKey) "synthetic-test-key" else null)
-            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.await("window.LedgerUI && document.readyState === 'complete' && document.querySelector('#month h1')", 45_000)
@@ -588,7 +588,7 @@ class AssistantReportUiTest {
                 priorVision.model, priorVision.retries, null)
             if (wroteSyntheticKey) vision.clearApiKey()
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent, rawQuestionConsent = priorAssistant.rawQuestionConsent)
             app.changed()
         }
     }
@@ -654,7 +654,7 @@ class AssistantReportUiTest {
             val url = "https://assistant.example.invalid/v1"
             vision.save(false, false, "custom", url, "vision-test", 0,
                 if (wroteSyntheticKey) "synthetic-test-key" else null)
-            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.await("window.LedgerUI && document.readyState === 'complete' && document.querySelector('#month h1')", 45_000)
@@ -680,7 +680,7 @@ class AssistantReportUiTest {
                 priorVision.model, priorVision.retries, null)
             if (wroteSyntheticKey) vision.clearApiKey()
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, summaryConsent = priorAssistant.summaryConsent, rawQuestionConsent = priorAssistant.rawQuestionConsent)
             app.changed()
         }
     }
@@ -755,7 +755,7 @@ class AssistantReportUiTest {
             vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
                 priorVision.model, priorVision.retries, null)
             assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
-                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent, priorAssistant.rawQuestionConsent)
         }
     }
 }

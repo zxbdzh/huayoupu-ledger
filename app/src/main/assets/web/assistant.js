@@ -1,6 +1,7 @@
 /* 账本助手页面：结果卡与逐笔明细只在本地渲染，原生层只把受控状态发给模型。 */
 const AssistantScreen = (() => {
   const bridge = window.LedgerNative;
+  const assistantIdentity = '<span class="asst-identity"><img src="xiaopu-avatar.png" width="28" height="28" alt=""/><span>小谱</span></span>';
   let snapshot = null;
   let session = null;
   let currentId = null;
@@ -11,6 +12,10 @@ const AssistantScreen = (() => {
   let renderedTurns = 0;
   // 统计卡默认收起，用户点「查看统计」才展开；轮询重建 HTML 后按这个集合恢复。
   const expandedStats = new Set();
+  // 用户在本机选中的卡行：只描述下一条问句要接着问谁，问句发出后即失效。
+  let pendingPick = null;
+  // 按次证据只服务下一问，发出、切换会话或新建后立即失效。
+  let pendingEvidence = null;
 
   const el = (id) => document.getElementById(id);
   const money = (cents) => {
@@ -53,6 +58,7 @@ const AssistantScreen = (() => {
   function open() {
     readSnapshot();
     ensureSession();
+    pendingPick = null; pendingEvidence = null;
     session = currentId ? readSession(currentId) : null;
     draw();
     // 内容高度在首帧后才稳定，补一次滚动，确保打开就停在最新一轮。
@@ -64,6 +70,7 @@ const AssistantScreen = (() => {
 
   function close() {
     stopPolling();
+    pendingPick = null; pendingEvidence = null;
     // 普通浏览器也会经过关闭回调；有原生桥时仍需清除临时商户授权。
     bridge?.assistantShowSession?.('');
   }
@@ -155,6 +162,8 @@ const AssistantScreen = (() => {
       button.onclick = () => {
         currentId = button.dataset.id;
         renderedTurns = 0;
+        // 选中的卡行属于原会话，切换后不能继续指向它。
+        pendingPick = null; pendingEvidence = null;
         session = readSession(currentId);
         drawList();
         drawLog();
@@ -171,18 +180,22 @@ const AssistantScreen = (() => {
     if (turns.length === 0) {
       renderedTurns = 0;
       const name = snapshot?.memory?.active ? snapshot.memory.name : '';
+      const starters = [
+        ['fa-chart-simple', '上周哪类花得最多？'],
+        ['fa-calendar-days', '这个月比上个月多花了吗？'],
+        ['fa-wallet', '这个月的预算还剩多少？'],
+      ];
+      if (snapshot?.memory?.active && snapshot.memory.merchants.length) starters[2] = ['fa-book-open', '你记住了哪些商户？'];
       box.innerHTML = `<div class="asst-empty">
-        <p>${name ? `${escapeHtml(name)}，想查点什么？` : '试试这样问：'}</p>
-        <button type="button" data-q="这个月外卖花了多少">这个月外卖花了多少</button>
-        <button type="button" data-q="和上个月比呢">和上个月比呢</button>
-        <button type="button" data-q="这个月支出按分类排行">这个月支出按分类排行</button>
-        <button type="button" data-q="最近常去的商户有哪些">最近常去的商户有哪些</button>
-        ${snapshot?.memory?.active && snapshot.memory.merchants.length ? '<button type="button" data-q="你记住了哪些商户？">你记住了哪些商户？</button>' : ''}
+        ${assistantIdentity}
+        <p>${name ? `${escapeHtml(name)}，` : ''}想从哪笔开销聊起？</p>
+        <div class="asst-starters">${starters.map(([icon, q]) => `<button type="button" data-q="${q}"><i aria-hidden="true" class="fa-solid ${icon}"></i><span>${q}</span><i aria-hidden="true" class="fa-solid fa-chevron-right"></i></button>`).join('')}</div>
       </div>`;
-      box.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => send(b.dataset.q)));
+      // 首页例句不是用户手输原文，发送时按生成问句标记来源。
+      box.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => send(b.dataset.q, true)));
       return;
     }
-    box.innerHTML = turns.map((turn, i) => renderTurn(turn, i >= renderedTurns, `${session.id}:${i}`)).join('');
+    box.innerHTML = turns.map((turn, i) => renderTurn(turn, i >= renderedTurns, `${session.id}:${i}`, turns[i - 1])).join('');
     renderedTurns = turns.length;
     box.querySelectorAll('[data-detail]').forEach((button) => {
       button.onclick = () => openDetail(JSON.parse(button.dataset.detail));
@@ -194,7 +207,7 @@ const AssistantScreen = (() => {
       const apply = (open) => {
         body.hidden = !open;
         button.setAttribute('aria-expanded', String(open));
-        button.textContent = open ? '收起统计' : `查看统计 (${body.children.length})`;
+        button.textContent = open ? '收起详情' : (button.dataset.label || '查看依据');
       };
       apply(expandedStats.has(key));
       button.onclick = () => {
@@ -224,10 +237,36 @@ const AssistantScreen = (() => {
         direction: node.dataset.jumpDirection || '',
       });
     });
-    // 建议追问：直接在当前会话里继续问，和空态推荐问句共用 data-q。
+    // 建议追问与首页例句都是渲染出来的问句：发送时按生成问句标记来源，不能冒充本轮手输。
     box.querySelectorAll('[data-q]').forEach((button) => {
-      button.onclick = () => send(button.dataset.q);
+      button.onclick = () => send(button.dataset.q, true);
     });
+    // 卡行「问」按钮：只把选中的对象交给本机，下一句仍由用户自己发。
+    box.querySelectorAll('[data-pick-turn]').forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        pick(Number(button.dataset.pickTurn), Number(button.dataset.pickCard), Number(button.dataset.pickRow));
+      };
+    });
+    // 按次证据：先选哪一笔，再勾要发送的字段。
+    box.querySelectorAll('[data-evidence-turn]').forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        openEvidence(Number(button.dataset.evidenceTurn), Number(button.dataset.evidenceCard));
+      };
+    });
+    // 明细卡的行可回到原账单；本机核对仍存在才打开，避免按旧行号指到别的记录。
+    box.querySelectorAll('[data-open-turn]').forEach((button) => {
+      button.onclick = (event) => {
+        event.stopPropagation();
+        openRow(Number(button.dataset.openTurn), Number(button.dataset.openCard), Number(button.dataset.openRow), button.getBoundingClientRect());
+      };
+    });
+    // 失败轮的重试沿用上一问原文，但它不是这一轮用户手输，同样按生成问句发送。
+    box.querySelectorAll('[data-retry-turn]').forEach((button) => {
+      button.onclick = () => retry(Number(button.dataset.retryTurn));
+    });
+    markPick();
   }
 
   /** 聊天布局下滚动容器是日志区，进入时定位到最新一轮。 */
@@ -254,20 +293,40 @@ const AssistantScreen = (() => {
         `<time>${label}</time></li>`;
     }).join('');
     const totalLabel = total >= 1000 ? `${(total / 1000).toFixed(1)} 秒` : `${total} 毫秒`;
-    return `<details class="asst-trace"><summary>用 ${tools.length} 个工具 · ${totalLabel}</summary><ul>${rows}</ul></details>`;
+    return `<details class="asst-trace"><summary>查询过程</summary><ul>${rows}</ul><small>共 ${tools.length} 次调用 · ${totalLabel}</small></details>`;
   }
 
-  function renderTurn(turn, isNew, key) {
+  /** 澄清候选通常是字符串；reference 这类带本机对象的候选允许给出显示名和提交值。 */
+  function choiceText(candidate) {
+    return typeof candidate === 'string' ? candidate
+      : String(candidate?.label || candidate?.name || candidate?.value || '');
+  }
+  function choiceValue(candidate) {
+    return typeof candidate === 'string' ? candidate
+      : String(candidate?.value || candidate?.label || candidate?.name || '');
+  }
+
+  function renderTurn(turn, isNew, key, previous) {
     const state = turn.state || 'completed';
     const status = turn.status || '';
     const cards = turn.cards || [];
-    const reports = cards.filter((card) => card.kind === 'report');
-    const stats = cards.filter((card) => card.kind !== 'report');
+    // 行选择交给原生层时使用原始 turn.cards 下标；按类型过滤后不能重新编号。
+    const indexed = cards.map((card, index) => ({ card, index }));
+    const reports = indexed.filter((item) => item.card.kind === 'report').map((item) => item.card);
+    // 新的明细回答以可见账单行为正文依据；旧快照的长说明和折叠入口照常可读。
+    const isInline = ({ card }) => card.kind === 'list' && card.presentation === 'inlineRecords' && card.rows?.length;
+    const records = indexed.filter(isInline);
+    const stats = indexed.filter((item) => item.card.kind !== 'report' && !isInline(item));
+    const evidenceLabel = stats.length === 1 ? ({summary:'看收支明细', breakdown:'看完整排行', trend:'看分期走势', list:'看账单明细', compare:'看对比详情'}[stats[0].card.kind] || '查看依据') : '查看查询依据';
+    // 名签与聊天已有的时间分组一致；缺时间的旧会话也要能认出第一位发言者。
+    const startsGroup = !previous || (turn.createdAt && (!previous.createdAt ||
+      day(turn.createdAt) !== day(previous.createdAt) || turn.createdAt - previous.createdAt >= 5 * 60 * 1000));
+    const showTime = turn.createdAt && startsGroup;
     // 每条说明带错误标记，失败文案单独着色，其余保持中性灰。
     const notes = [];
     // 已有流式文本时不再显示「正在查询」；卡片先到时换成整理说明的提示。
     if (state === 'running' && !turn.explanation) {
-      notes.push({ text: cards.length ? '查到了，正在整理…' : statusText('running') });
+      notes.push({ text: cards.length ? '查到了，正在整理…' : '正在回应…' });
     }
     else if (state === 'interrupted') notes.push({ text: '已停止查询' });
     else if (state === 'failed') notes.push({ text: turn.error || '这次没查成，可以重试', error: true });
@@ -276,55 +335,102 @@ const AssistantScreen = (() => {
     // 澄清卡：候选来自本地查询，用户点一下就把选择带回原问句。
     const choice = turn.choice;
     const actionable = !busy && state === 'completed' && session?.turns?.at(-1) === turn;
+    // 失败轮可以原地重试；旧问句按生成问句重发，不算这一轮的手输原文。
+    const retryable = !busy && state === 'failed' && session?.turns?.at(-1) === turn;
     const turnIndex = Number(key.slice(key.lastIndexOf(':') + 1));
     const choicePrompt = choice?.field === 'advice' ? '想听听怎么调整开销吗？'
-      : choice?.field === 'habit' ? `最近有几天在「${choice.merchant}」消费。要记住这个商户吗？` : '';
+      : choice?.field === 'habit' ? `最近有几天在「${choice.merchant}」消费。要记住这个商户吗？`
+      : choice?.field === 'reason' ? '想按完整期间核对，先选一段来比：'
+      : choice?.field === 'reference' ? '你想接着问哪一项？' : '';
     const choices = choice && Array.isArray(choice.candidates) && choice.candidates.length
       ? `${choicePrompt ? `<p class="asst-note">${escapeHtml(choicePrompt)}</p>` : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
-          `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${turnIndex}" data-choice-value="${escapeHtml(candidate)}">${escapeHtml(candidate)}</button>`).join('')}</div>`
+          `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${turnIndex}" data-choice-value="${escapeHtml(choiceValue(candidate))}">${escapeHtml(choiceText(candidate))}</button>`).join('')}</div>`
       : '';
-    const followUps = followUpsFor(turn);
+    const followUps = !choice && session?.turns?.at(-1) === turn ? followUpsFor(turn) : [];
     return `<div class="asst-turn${isNew ? ' is-new' : ''}">
-      ${turn.createdAt ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
+      ${showTime ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
       <div class="asst-question">${escapeHtml(turn.question || '')}</div>
       <div class="asst-answer">
+        ${startsGroup ? assistantIdentity : ''}
         ${notes.map((note) => `<p class="asst-note${note.error ? ' is-error' : ''}">${escapeHtml(note.text)}</p>`).join('')}
         ${turn.explanation ? `<div class="asst-note asst-md${state === 'running' ? ' is-streaming' : ''}">${renderMarkdown(turn.explanation)}</div>` : ''}
         ${state === 'failed' && turn.errorDetail ? `<p class="asst-diag">诊断码：${escapeHtml(turn.errorDetail)}</p>` : ''}
-        ${renderTrace(turn.tools)}
+        ${records.map(({card, index}) => renderRecordList(card, turnIndex, index)).join('')}
+        ${retryable ? `<div class="asst-choices"><button type="button" class="asst-choice" style="min-height:48px" data-retry-turn="${turnIndex}">再试一次</button></div>` : ''}
         ${choices}
         ${reports.map(renderReport).join('')}
         ${stats.length ? `<div class="asst-stats">
-          <button type="button" class="asst-stats-toggle" data-stats="${escapeHtml(key)}" aria-expanded="false">查看统计 (${stats.length})</button>
-          <div class="asst-stats-body" hidden>${stats.map(renderCard).join('')}</div>
+          <button type="button" class="asst-stats-toggle" data-stats="${escapeHtml(key)}" data-label="${evidenceLabel}" aria-expanded="false">${evidenceLabel}</button>
+          <div class="asst-stats-body" hidden>${stats.map((item) => renderCard(item.card, turnIndex, item.index)).join('')}</div>
         </div>` : ''}
-        ${followUps.length ? `<div class="asst-follow">${followUps.map((q) =>
-          `<button type="button" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join('')}</div>` : ''}
+        ${renderTrace(turn.tools)}
+        ${followUps.length ? `<div class="asst-follow" role="group" aria-label="继续问">${followUps.map(([label, q]) =>
+          `<button type="button" data-q="${escapeHtml(q)}" aria-label="${escapeHtml(q)}">${escapeHtml(label)}</button>`).join('')}</div>` : ''}
       </div>
     </div>`;
   }
 
-  /** 两个可点的追问，只用已查到的分类/商户，不额外请模型生成。 */
+  /**
+   * 把卡片实际查询范围说成口语，追问才能沿用眼前这段日期。
+   * 卡片没有日期时返回空串，问句退化成不带范围的通用说法，不能硬写「这个月」。
+   */
+  function scopeLabel(card) {
+    const from = String(card?.from || '').slice(0, 10);
+    const through = String(card?.through || '').slice(0, 10);
+    const shape = /^(\d{4})-(\d{2})-(\d{2})$/;
+    const start = shape.exec(from);
+    const end = shape.exec(through);
+    if (!start || !end) return '';
+    const [startYear, startMonth, startDay] = start.slice(1).map(Number);
+    const [endYear, endMonth, endDay] = end.slice(1).map(Number);
+    const now = new Date();
+    const pad = (value) => String(value).padStart(2, '0');
+    const thisMonth = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+    const previous = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const lastMonth = `${previous.getFullYear()}-${pad(previous.getMonth() + 1)}`;
+    const monthEnd = (year, month) => `${year}-${pad(month)}-${pad(new Date(year, month, 0).getDate())}`;
+    const month = from.slice(0, 7);
+    if (startYear === endYear && startMonth === endMonth) {
+      // 月初到今天，或完整自然月，口语就是「这个月 / 上个月」。
+      if (startDay === 1 && month === thisMonth && endDay === now.getDate()) return '这个月';
+      if (startDay === 1 && through === monthEnd(startYear, startMonth)) {
+        return month === lastMonth ? '上个月' : `${startYear}年${startMonth}月`;
+      }
+      return `${startYear}年${startMonth}月${startDay}日到${endDay}日`;
+    }
+    const endYearLabel = startYear === endYear ? '' : `${endYear}年`;
+    return `${startYear}年${startMonth}月${startDay}日到${endYearLabel}${endMonth}月${endDay}日`;
+  }
+
+  /** 两个可点的追问，只用卡里已查到的范围和对象，不额外请模型生成。 */
   function followUpsFor(turn) {
     if (turn.state !== 'completed' || (turn.status && turn.status !== 'ok')) return [];
     const card = (turn.cards || [])[0];
     if (!card) return [];
-    const word = /收入/.test(turn.question || '') ? '收入' : '支出';
-    const top = (card.rows || [])[0]?.name || '';
-    let list;
-    if (card.kind === 'breakdown' && top) {
-      const amountAsk = word === '收入' ? `${top}这个月收入多少` : `${top}这个月花了多少`;
-      list = [`${top}最近半年走势`, amountAsk];
+    const word = card.direction === 'INCOME' || turn.carry?.direction === 'income' ? '收入' : '支出';
+    const scope = scopeLabel(card);
+    const ranking = ['按分类看看', `${scope}${word}按分类排行`];
+    const topTwo = ['看最大的两笔', `${scope}金额最大的两笔${word}是哪两笔？`];
+    let options;
+    if (card.kind === 'breakdown' && card.rows?.length) {
+      const group = card.groupBy === 'merchant' ? '那家店' : '那一类';
+      options = [['看看最多的两笔', `${group}最大的两笔呢？`], ranking];
+      if (card.groupBy === 'category') options[1] = ['按商户看看', `${scope}${word}按商户排行`];
+    } else if (card.kind === 'list' && card.presentation === 'inlineRecords' && card.rows?.length) {
+      const period = scope === '上个月' ? '这个月' : '上个月';
+      options = [['看看第一笔', '看看第一笔。'], [`换成${period}`, `换成${period}。`]];
     } else if (card.kind === 'summary') {
-      list = [`这个月${word}按分类排行`, `最近半年${word}走势`];
-    } else if (card.kind === 'trend') {
-      list = ['和上个月比', `这个月${word}按分类排行`];
-    } else if (card.kind === 'compare') {
-      list = [`这个月${word}按分类排行`, `最近半年${word}走势`];
+      options = [ranking, topTwo];
+    } else if (card.kind === 'compare' || card.kind === 'report') {
+      // 差额卡先回答「多花在哪」，比再排一次序更贴近刚才的发现。
+      const more = Number(card.delta) > 0;
+      options = [[`${more ? '多' : '少'}花在哪几类`, `${scope}${word}按分类排行`], ['看主要商户', `${scope}${word}按商户排行`]];
+    } else if (card.kind === 'budget') {
+      options = [['哪类花最多', `${scope}${word}按分类排行`], ['这个月收支多少', `${scope}收支多少`]];
     } else {
-      list = [`这个月${word}按分类排行`, '和上个月比'];
+      options = [ranking, ['看主要商户', `${scope}${word}按商户排行`]];
     }
-    return [...new Set(list)].filter((q) => q !== turn.question).slice(0, 2);
+    return options.filter(([, question]) => question !== turn.question);
   }
 
   function renderReport(card) {
@@ -365,7 +471,43 @@ const AssistantScreen = (() => {
     </section>`;
   }
 
-  function renderCard(card) {
+  /** 行内「问」按钮：只把这一行交给本机，下一句问句仍由用户发起。 */
+  function pickButton(turn, card, row, name, label = '问') {
+    return `<button type="button" class="asst-row-pick" data-pick-turn="${turn}" data-pick-card="${card}" data-pick-row="${row}" data-idle-label="${label}" aria-pressed="false" aria-label="选中 ${escapeHtml(name)} 继续问">${label}</button>`;
+  }
+
+  /** 明细卡里的条目和范围来自本机快照。按原行号继续追问或核对原账单。 */
+  function renderRecordList(card, turn, index) {
+    const shortDate = (iso) => {
+      const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+      return parts ? `${Number(parts[2])}月${Number(parts[3])}日` : '';
+    };
+    const filters = (card.filters || []).filter(f => f.label !== '日期' && f.label !== '方向').map(f => f.value).filter(Boolean);
+    const sameYear = card.from?.slice(0, 4) === card.through?.slice(0, 4);
+    const range = card.from === card.through && shortDate(card.from) ? `${card.from.slice(0, 4)}年${shortDate(card.from)}`
+      : sameYear && shortDate(card.from) && shortDate(card.through) ? `${card.from.slice(0, 4)}年${shortDate(card.from)} – ${shortDate(card.through)}` : scopeLabel(card);
+    const rows = card.rows.map((row, i) => {
+      const merchant = row.merchant || '未填写商户';
+      const date = row.occurredAt > 0 ? shortDate(day(row.occurredAt)) : '';
+      const meta = [date, filters.includes(row.category) ? '' : row.category, row.state === 'REVIEW' ? '待确认' : ''].filter(Boolean).join(' · ');
+      const isIncome = row.direction === 'INCOME';
+      const knownAmount = typeof row.amount === 'number' && Number.isFinite(row.amount);
+      const amount = knownAmount ? `${isIncome && row.amount > 0 ? '+' : ''}${money(row.amount)}` : '金额待核实';
+      return `<div class="asst-row asst-record-line">
+        <button type="button" class="asst-row-open" data-open-turn="${turn}" data-open-card="${index}" data-open-row="${i}" aria-label="打开${escapeHtml(merchant)}的原账单，${escapeHtml([date, row.category, amount].filter(Boolean).join('，'))}">
+          ${categoryBadge(row.category || '其他', row.direction)}
+          <span class="asst-record-who"><span class="asst-name">${escapeHtml(merchant)}</span><small>${escapeHtml(meta)}</small></span>
+          <strong class="asst-record-amount${isIncome ? ' is-income' : ''}">${escapeHtml(amount)}</strong>
+        </button>${pickButton(turn, index, i, merchant, '问这笔')}
+      </div>`;
+    }).join('');
+    const caption = [range, ...filters].filter(Boolean).join(' · ');
+    return `<section class="asst-records" aria-label="对应账单"><div class="asst-records-caption">${escapeHtml(caption)}</div>${rows}
+      <button type="button" class="asst-detail" data-evidence-turn="${turn}" data-evidence-card="${index}">发一笔给模型解释</button>
+    </section>`;
+  }
+
+  function renderCard(card, turnIndex, cardIndex) {
     const filters = (card.filters || []).map((f) => `${f.label}：${f.value}`).join(' · ');
     const detail = escapeHtml(JSON.stringify(card.detail || {}));
     const head = `<div class="asst-card-head">${escapeHtml(filters)}</div>`;
@@ -385,15 +527,16 @@ const AssistantScreen = (() => {
     } else if (card.kind === 'breakdown') {
       const direction = card.direction || carry.direction || '';
       // 分类行用统计页同一套图标，商户分组没有图标时退回首字。
-      body = (card.rows || []).map((row) => `<div class="asst-row is-jump"
+      body = (card.rows || []).map((row, rowIndex) => `<div class="asst-row is-jump"
           data-jump-month="${escapeHtml(month)}" data-jump-query="${escapeHtml(row.name)}"
           data-jump-direction="${escapeHtml(direction)}">
         ${categoryBadge(row.name, card.direction)}
         <span class="asst-name">${escapeHtml(row.name)}</span>
         <span class="asst-amount">${money(row.amount)}</span>
         <span class="asst-count">${row.count} 笔</span>
+        ${pickButton(turnIndex, cardIndex, rowIndex, row.name)}
       </div>`).join('');
-      hint = '点分类或商户可查看原始账单';
+      hint = '点分类或商户可查看原始账单，点「问」沿这一项继续追问';
     } else if (card.kind === 'compare') {
       const ratio = card.ratio == null ? '' : `${(card.ratio * 100).toFixed(1)}%`;
       const delta = Number(card.delta || 0);
@@ -433,12 +576,18 @@ const AssistantScreen = (() => {
       }).join('');
       if (series.some((row) => row.detail)) hint = '点月份查看对应账单';
     } else if (card.kind === 'list') {
-      body = (card.rows || []).map((row) => `<div class="asst-row is-list">
+      // 明细行可继续追问，也可核对原账单；原账单由原生层重新验证这条仍指向同一笔。
+      body = (card.rows || []).map((row, rowIndex) => `<div class="asst-row is-list">
         ${categoryBadge(row.category || row.merchant || '其他', row.direction)}
         <span class="asst-name">${escapeHtml(row.merchant || '未填写商户')}
           <span class="asst-sub">${escapeHtml(row.category || '')} · ${day(row.occurredAt)}</span></span>
         <span class="asst-amount">${money(row.amount)}</span>
+        <span class="asst-row-actions">
+          ${pickButton(turnIndex, cardIndex, rowIndex, row.merchant || '这笔账单')}
+          <button type="button" class="asst-row-open" data-open-turn="${turnIndex}" data-open-card="${cardIndex}" data-open-row="${rowIndex}" aria-label="打开 ${escapeHtml(row.merchant || '这笔账单')} 的原账单">账单</button>
+        </span>
       </div>`).join('');
+      hint = '点「问」沿这一笔继续追问，点「账单」核对原始记录';
     }
     return `<div class="asst-card">${head}${body}
       ${hint ? `<p class="asst-hint">${hint}</p>` : ''}
@@ -579,7 +728,9 @@ const AssistantScreen = (() => {
     sendButton.hidden = busy;
     stopButton.hidden = !busy;
     sendButton.disabled = setupOpen || busy;
-    input.placeholder = allowed ? '问一句…' : '请先在助手设置中确认发送范围';
+    input.placeholder = !allowed ? '请先确认发送范围'
+      : pendingEvidence ? '想就这条账问什么？'
+      : pendingPick ? '想接着问什么？' : '想聊哪笔开销？';
     // 展开设置时整页可滚动，避免长地址或说明被裁掉。
     el('assistant').classList.toggle('setup-open', setupOpen);
   }
@@ -593,7 +744,9 @@ const AssistantScreen = (() => {
       toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.id = 'asst-settings';
-      toggle.textContent = '设置';
+      toggle.innerHTML = '<i aria-hidden="true" class="fa-solid fa-sliders"></i>';
+      toggle.setAttribute('aria-label', '助手设置');
+      toggle.title = '助手设置';
       toggle.setAttribute('aria-controls', 'asst-setup');
       el('asst-history-open').before(toggle);
       toggle.onclick = () => {
@@ -612,10 +765,11 @@ const AssistantScreen = (() => {
     box.innerHTML = `
       <div class="asst-setup-heading"><button type="button" id="asst-memory-open">本机偏好</button></div>
       <label class="asst-field"><input type="checkbox" id="asst-enabled" ${config.enabled ? 'checked' : ''}> 开启账本助手</label>
-      <p class="muted small asst-address" id="asst-service-address">服务地址：${escapeHtml(baseUrl || '未配置，请先在 AI 设置中填写')}</p>
-      <p class="asst-warn" id="asst-disclosure"><strong>会发送</strong>：你主动发送的问题、近期问句、查询状态，以及账单统计数字（如金额、笔数）、统计日期、收支方向和匿名分组。<br><strong>账本中不会发送</strong>：商户、分类名、备注、账户、标签、截图和逐笔记录。</p>
+      <p class="muted small asst-address" id="asst-service-address">实际发送地址：<strong>${escapeHtml(baseUrl || '未配置，请先在 AI 设置中填写')}</strong></p>
+      <p class="asst-warn" id="asst-disclosure"><strong>会发送</strong>：你主动输入并发送的问题原文（包括你自行输入的名称和金额）、追问所需的脱敏历史线索、查询状态，以及账单统计数字（如金额、笔数）、统计日期、收支方向和匿名分组。<br><strong>账本中不会发送</strong>：商户、分类名、备注、账户、标签、截图和逐笔记录。</p>
       <label class="asst-field"><input type="checkbox" id="asst-consent" ${!addressChanged && config.chatConsent ? 'checked' : ''}> 我同意向此地址发送对话</label>
       <label class="asst-field"><input type="checkbox" id="asst-summary-consent" ${!addressChanged && config.summaryConsent ? 'checked' : ''}> 我同意向此地址发送账单统计摘要</label>
+      <label class="asst-field"><input type="checkbox" id="asst-raw-consent" ${!addressChanged && config.rawQuestionConsent ? 'checked' : ''}> 我同意向此地址原样发送我主动输入的问题原文（含自行输入的名称和金额）</label>
       <label class="asst-field">助手文本模型<input id="asst-model" value="${escapeHtml(config.model || '')}" placeholder="例如 gpt-4o-mini"></label>
       <div class="asst-actions">
         <button type="button" id="asst-save">保存</button>
@@ -698,6 +852,7 @@ const AssistantScreen = (() => {
       enabled: el('asst-enabled').checked,
       chatConsent: el('asst-consent').checked,
       summaryConsent: el('asst-summary-consent').checked,
+      rawQuestionConsent: el('asst-raw-consent').checked,
       model,
       baseUrl,
     })));
@@ -779,18 +934,29 @@ const AssistantScreen = (() => {
     item.run();
   }
 
-  function send(question) {
+  /**
+   * 发送一句问句。generated=true 用于固定例句、卡片按钮和重试：
+   * 这些文字不是用户这一轮亲手输入的原文，必须让原生层按生成来源处理。
+   */
+  function send(question, generated = false) {
     const text = (question ?? el('asst-question').value).trim();
     if (!text) return;
     if (!currentId) ensureSession();
-    const result = JSON.parse(bridge.assistantAsk(currentId, text));
+    // 勾选的证据只跟这一问走；失败时也一并清掉，避免用户以为下一问还会带上。
+    const evidence = pendingEvidence;
+    const result = JSON.parse(evidence
+      ? bridge.assistantAskWithEvidence(currentId, text, JSON.stringify(evidence))
+      : generated ? bridge.assistantSuggested(currentId, text) : bridge.assistantAsk(currentId, text));
     if (result.ok === false) {
       el('asst-question').value = '';
+      pendingEvidence = null;
       notify(result.error || '发送失败');
       return;
     }
     el('asst-question').value = '';
     busy = true;
+    // 选中的卡行只服务接下来这一问，发出后不再指向更晚的问句。
+    pendingPick = null; pendingEvidence = null;
     session = readSession(currentId);
     drawLog();
     drawComposer();
@@ -809,12 +975,106 @@ const AssistantScreen = (() => {
       return;
     }
     busy = true;
+    pendingPick = null; pendingEvidence = null;
     session = readSession(currentId);
     drawLog();
     drawComposer();
     scrollBottom();
     pollDeadline = Date.now() + 90_000;
     startPolling();
+  }
+
+  /** 卡行选中：只把对象交给本机记下，下一句问句才真正使用它。 */
+  function pick(turn, card, row) {
+    if (busy || !currentId) return;
+    const result = JSON.parse(bridge.assistantPick(currentId, turn, card, row));
+    if (result.ok === false) {
+      notify(result.error || '这个对象已变化，请重新查询');
+      return;
+    }
+    pendingPick = { turn, card, row };
+    markPick();
+    drawComposer();
+    el('asst-question').focus({preventScroll: true});
+    notify('已选中，可以接着问');
+  }
+
+  /** 按原始卡下标标出选中行，避免过滤或重排后标记到别的行。 */
+  function markPick() {
+    document.querySelectorAll('#asst-log [data-pick-turn]').forEach((button) => {
+      const selected = !!pendingPick && Number(button.dataset.pickTurn) === pendingPick.turn &&
+        Number(button.dataset.pickCard) === pendingPick.card && Number(button.dataset.pickRow) === pendingPick.row;
+      button.setAttribute('aria-pressed', String(selected));
+      button.textContent = selected ? '已选' : button.dataset.idleLabel;
+      button.closest('.asst-row')?.classList.toggle('is-picked', selected);
+    });
+  }
+
+  /** 旧卡行打开原账单：原生层按当时的快照核对，已变化时不按新行号打开别的账。 */
+  function openRow(turn, card, row, anchor) {
+    if (!currentId) return;
+    const result = JSON.parse(bridge.assistantOpenRow(currentId, turn, card, row));
+    if (result.ok === false) {
+      notify(result.error || '这笔账单已变化，请重新查询');
+      return;
+    }
+    // 复用原有账单面板的校验：记录被删或改号时 openRecord 会拒绝并提示。
+    openRecord(Number(result.id), true, anchor, () => open());
+  }
+
+  /**
+   * 按次证据：先选一笔，再勾要发送的字段。
+   * 只发送勾选项，只用于下一问；字段值仍由原生层从本机快照重新取。
+   */
+  function openEvidence(turn, cardIndex) {
+    const card = session?.turns?.[turn]?.cards?.[cardIndex];
+    const rows = card?.rows || [];
+    if (!rows.length) return notify('这条账单已变化，请重新查询');
+    const chooseRow = (index) => showEvidenceFields(turn, cardIndex, index);
+    if (rows.length === 1) return chooseRow(0);
+    showSheet('发哪一笔给模型解释？', `<p class="sheet-copy">只会发送你勾选的字段，仅用于下一问。</p>
+      <div class="asst-starters">${rows.map((row, index) => `<button type="button" data-evidence-row="${index}">
+        <i aria-hidden="true" class="fa-solid fa-receipt"></i>
+        <span>${escapeHtml(row.merchant || '未填写商户')} · ${escapeHtml(money(row.amount))}</span>
+        <i aria-hidden="true" class="fa-solid fa-chevron-right"></i></button>`).join('')}</div>`);
+    el('sheet').querySelectorAll('[data-evidence-row]').forEach((button) => {
+      button.onclick = () => chooseRow(Number(button.dataset.evidenceRow));
+    });
+  }
+
+  function showEvidenceFields(turn, cardIndex, rowIndex) {
+    const row = session?.turns?.[turn]?.cards?.[cardIndex]?.rows?.[rowIndex];
+    if (!row) return notify('这条账单已变化，请重新查询');
+    const fields = [
+      ['date', '日期', row.occurredAt > 0 ? day(row.occurredAt) : ''],
+      ['amount', '金额', typeof row.amount === 'number' ? money(row.amount) : ''],
+      ['category', '分类', row.category || ''],
+      ['merchant', '商户', row.merchant || ''],
+    ].filter(([, , value]) => value);
+    const address = snapshot?.baseUrl || '未配置发送地址';
+    showSheet('发送这条账单？', `<p class="sheet-copy">只发送你勾选的内容，仅用于下一问。接收地址：<strong class="asst-address">${escapeHtml(address)}</strong></p>
+      <div class="asst-evidence">${fields.map(([key, label, value]) => `<label class="asst-evidence-field">
+        <input type="checkbox" data-evidence-field="${key}" checked><span>${label}</span><strong>${escapeHtml(value)}</strong></label>`).join('')}</div>
+      <p class="muted small">备注、截图和账单编号不会发送。下一问发完即失效。</p>
+      <div class="sheet-actions"><button type="button" onclick="closeSheet()">取消</button>
+        <button type="button" class="primary" id="asst-evidence-send">记下这些字段</button></div>`);
+    el('asst-evidence-send').onclick = () => {
+      const picked = Array.from(el('sheet').querySelectorAll('[data-evidence-field]'))
+        .filter((input) => input.checked).map((input) => input.dataset.evidenceField);
+      if (!picked.length) return notify('请至少勾选一项');
+      pendingEvidence = { turn, card: cardIndex, row: rowIndex, fields: picked };
+      closeSheet();
+      el('asst-question').focus({preventScroll: true});
+      notify(`下一问会带上勾选的 ${picked.length} 项`);
+    };
+  }
+
+  /** 失败轮重试：沿用旧问句，但按生成问句记来源，不能伪装成这一轮的手输。 */
+  function retry(turnIndex) {
+    if (busy) return;
+    const turn = session?.turns?.[turnIndex];
+    if (!turn || turn.state !== 'failed' || !turn.question) return;
+    send(turn.question, true);
   }
 
   function stop() {
@@ -830,6 +1090,7 @@ const AssistantScreen = (() => {
     const created = JSON.parse(bridge.assistantNew());
     if (!created.ok) return;
     currentId = created.session.id;
+    pendingPick = null; pendingEvidence = null;
     bridge.assistantShowSession(currentId);
     renderedTurns = 0;
     session = created.session;
@@ -890,6 +1151,7 @@ const AssistantScreen = (() => {
       closeSheet();
       bridge.assistantDelete(currentId);
       currentId = null;
+      pendingPick = null; pendingEvidence = null;
       readSnapshot();
       ensureSession();
       session = currentId ? readSession(currentId) : null;

@@ -1,5 +1,6 @@
 package net.ankio.ledger.assistant
 
+import android.database.Cursor
 import net.ankio.ledger.data.BillTags
 import net.ankio.ledger.data.CategoryCatalog
 import net.ankio.ledger.data.LedgerReadView
@@ -143,6 +144,94 @@ class AssistantQueryService(
                 detailArgs(current.copy(from = base.first, through = base.second))
             } else JSONObject.NULL)
             .put("message", "${if (currentMonth) "本月" else "${f.from.monthValue}月至${f.through.monthValue}月"}可按明确包含「${f.keyword}」字样的记录估算；未明确标记的账单可能遗漏，不代表全部。要按可识别记录估算吗？")
+    }
+
+    /**
+     * 只读退款汇总。两种口径分开算，不互相顶替：
+     * 「按记录时间」数的是本期新记进来的退款增量（未确认的退款待办不计）；
+     * 「按消费时间」数的是本期消费的账单截至现在一共退了多少。
+     */
+    internal fun refundSummary(args: JSONObject): JSONObject {
+        val f = filters(args, null, null)
+        val start = startMillis(f.from)
+        val end = startMillis(f.through.plusDays(1))
+        val db = store.readableDatabase
+        fun totals(sql: String): Pair<Long, Int> = db.rawQuery(sql, arrayOf(start.toString(), end.toString())).use { c ->
+            if (c.moveToNext()) c.getLong(0) to c.getInt(1) else 0L to 0
+        }
+        // 退款增量只在 capture_history 里；累计口径的页面报的是新的累计值，
+        // 必须先减去同一笔上一次的累计值才是这次新增，否则重复退款会被算两遍。
+        val (recordedCents, recordedCount) = totals(
+            """SELECT COALESCE(SUM(x.delta),0),COUNT(*) FROM (
+                 SELECT h.at AS at,h.record_id AS record_id,
+                   CASE WHEN h.refund_mode='single' THEN COALESCE(h.refund_amount,0)
+                        ELSE MAX(0,COALESCE(h.refund_amount,0)-COALESCE(h.prev,0)) END AS delta
+                 FROM (SELECT record_id,sequence,at,kind,refund_mode,refund_amount,
+                              LAG(refund_amount) OVER (PARTITION BY record_id ORDER BY sequence) AS prev
+                       FROM capture_history WHERE kind IN ('partial_refund','full_refund')) h
+               ) x
+               WHERE x.at>=? AND x.at<? AND x.delta>0
+                 AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=x.record_id)""",
+        )
+        // 按原消费时间：records.refund_amount 是当前累计已退，不能当作本期新增。
+        val (consumedCents, consumedCount) = totals(
+            """SELECT COALESCE(SUM(r.refund_amount),0),COUNT(*) FROM records r
+               WHERE COALESCE(r.refund_amount,0)>0 AND r.occurred_at>=? AND r.occurred_at<?
+                 AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)""",
+        )
+        return JSONObject().put("from", f.from.toString()).put("through", f.through.toString())
+            .put("recordedCents", recordedCents).put("recordedCount", recordedCount)
+            .put("consumedCents", consumedCents).put("consumedCount", consumedCount)
+    }
+
+    /**
+     * 只读报销待回款：只算已提交申请、且明细有申请金额的部分；
+     * 仅标记需报销还没有申请记录的支出单列为「进度未知」，不并进金额。
+     */
+    internal fun reimbursementOutstanding(): JSONObject = synchronized(store) {
+        val db = store.readableDatabase
+        val requested = mutableMapOf<String, Long>()
+        db.rawQuery("SELECT record_uid,payload FROM reimbursement_expenses", null).use { c ->
+            while (c.moveToNext()) {
+                val payload = runCatching { JSONObject(c.getString(1)) }.getOrNull() ?: continue
+                requested[c.getString(0)] = payload.optLong("requestedCents", 0L)
+            }
+        }
+        // 草稿单（submittedAt 为 0）不算已提交，避免把还没交上去的钱当成待回款。
+        val submitted = mutableSetOf<String>()
+        db.rawQuery("SELECT uid,payload FROM reimbursement_claims", null).use { c ->
+            while (c.moveToNext()) {
+                val payload = runCatching { JSONObject(c.getString(1)) }.getOrNull() ?: continue
+                if (payload.optLong("submittedAt", 0L) > 0) submitted += c.getString(0)
+            }
+        }
+        var claimCents = 0L
+        var claimCount = 0
+        db.rawQuery("SELECT record_uid,claim_uid FROM reimbursement_items", null).use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(1) !in submitted) continue
+                val amount = requested[c.getString(0)] ?: 0L
+                if (amount <= 0L) continue
+                claimCents += amount
+                claimCount++
+            }
+        }
+        var receivedCents = 0L
+        db.rawQuery("SELECT claim_uid,amount FROM reimbursement_repayments", null).use { c ->
+            while (c.moveToNext()) if (c.getString(0) in submitted) receivedCents += c.getLong(1)
+        }
+        val markedOnly = db.rawQuery(
+            """SELECT COUNT(*) FROM records r
+               WHERE r.state='POSTED' AND r.direction='EXPENSE' AND r.requires_reimbursement=1
+                 AND NOT EXISTS(SELECT 1 FROM reimbursement_items i WHERE i.record_uid=r.uid)
+                 AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)""",
+            null,
+        ).use { if (it.moveToNext()) it.getInt(0) else 0 }
+        JSONObject().put("claimCents", claimCents).put("claimCount", claimCount)
+            .put("receivedCents", receivedCents)
+            // 回款可能因历史数据多于申请，展示时不能出现负的待回款。
+            .put("outstandingCents", (claimCents - receivedCents).coerceAtLeast(0L))
+            .put("markedOnlyCount", markedOnly)
     }
 
     private fun budget(args: JSONObject, previous: JSONObject?): JSONObject {
@@ -888,31 +977,53 @@ class AssistantQueryService(
                 args += listOf(beforeAt.toString(), beforeAt.toString(), beforeId.toString())
             }
         }
-        // 按序号排序（SQLite 从 1 开始）：第 5 列才是统计金额；写错列会按备注排序。
-        val order = if (sort == "amount") "5 DESC,r.occurred_at DESC,r.id DESC" else "r.occurred_at DESC,r.id DESC"
+        val order = if (sort == "amount") "displayed_amount DESC,r.occurred_at DESC,r.id DESC" else "r.occurred_at DESC,r.id DESC"
         val rows = JSONArray()
         val displayedAmount = if (f.reviewOnly) "r.amount" else amount
         store.readableDatabase.rawQuery(
-            "SELECT r.id,r.merchant,r.category,r.note,$displayedAmount,r.direction,r.occurred_at,r.state," +
-                "r.refund_amount,r.refund_original,r.refund_mode,r.reason FROM records r " +
+            "SELECT ${recordColumns(displayedAmount)} FROM records r " +
                 "WHERE $condition$extra ORDER BY $order LIMIT $limit",
             args.toTypedArray(),
         ).use { c ->
-            while (c.moveToNext()) rows.put(JSONObject().put("id", c.getLong(0)).put("merchant", c.getString(1))
-                .put("category", c.getString(2)).put("note", c.getString(3))
-                // 首页用未知金额表示尚待核实，不能被统计用的 COALESCE 改成零元。
-                .put("amount", if (c.isNull(4)) JSONObject.NULL else c.getLong(4)).put("direction", c.getString(5))
-                .put("occurredAt", c.getLong(6)).put("state", c.getString(7)).apply {
-                    if (!c.isNull(8)) put("refunded", c.getLong(8))
-                    if (!c.isNull(9)) put("originalAmount", c.getLong(9))
-                    if (f.reviewOnly) {
-                        put("refundMode", c.getString(10))
-                        put("reason", c.getString(11))
-                    }
-                })
+            while (c.moveToNext()) rows.put(recordRow(c, f.reviewOnly))
         }
         return rows
     }
+
+    /**
+     * 卡片行点选后的只读核对入口：账单 UID 与 ID 必须同时对上。
+     * 已删除或标识不符时返回 null —— 调用方只能说明现状，不能改用同一行号另指一笔。
+     */
+    fun recordByRef(uid: String, id: Long): JSONObject? {
+        if (id <= 0L || uid.isBlank()) return null
+        // 待确认账单用原始金额，已入账的用统计口径，与明细列表完全一致。
+        val amount = "CASE WHEN r.state='REVIEW' THEN r.amount ELSE ${ReimbursementStore.statisticalAmountSql()} END"
+        return store.readableDatabase.rawQuery(
+            "SELECT ${recordColumns(amount)} FROM records r WHERE r.id=? AND r.uid=? " +
+                "AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id)",
+            arrayOf(id.toString(), uid),
+        ).use { c -> if (c.moveToNext()) recordRow(c, reviewOnly = c.getString(8) == "REVIEW") else null }
+    }
+
+    /** 明细行的列顺序；UID 与 ID 一起取，卡片快照和只读核对才指向同一条记录。 */
+    private fun recordColumns(amount: String) = "r.id,r.uid,r.merchant,r.category,r.note,$amount AS displayed_amount," +
+        "r.direction,r.occurred_at,r.state,r.refund_amount,r.refund_original,r.refund_mode,r.reason"
+
+    /** 列表行与点选核对共用同一投影，字段含义不会在两处漂移。 */
+    private fun recordRow(c: Cursor, reviewOnly: Boolean): JSONObject = JSONObject()
+        .put("id", c.getLong(0)).put("uid", c.getString(1))
+        .put("merchant", c.getString(2)).put("category", c.getString(3)).put("note", c.getString(4))
+        // 首页用未知金额表示尚待核实，不能被统计用的 COALESCE 改成零元。
+        .put("amount", if (c.isNull(5)) JSONObject.NULL else c.getLong(5))
+        .put("direction", c.getString(6)).put("occurredAt", c.getLong(7)).put("state", c.getString(8))
+        .apply {
+            if (!c.isNull(9)) put("refunded", c.getLong(9))
+            if (!c.isNull(10)) put("originalAmount", c.getLong(10))
+            if (reviewOnly) {
+                put("refundMode", c.getString(11))
+                put("reason", c.getString(12))
+            }
+        }
 
     private fun detailArgs(f: Filters): JSONObject = JSONObject()
         .put("from", f.from.toString()).put("through", f.through.toString())

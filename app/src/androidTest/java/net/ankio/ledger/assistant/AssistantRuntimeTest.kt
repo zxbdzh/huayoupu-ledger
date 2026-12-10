@@ -194,7 +194,7 @@ class AssistantRuntimeTest {
     /** 模型修正查询时可以换工具，旧参数错误不能覆盖后续真实成功结果。 */
     @Test
     fun repairedQueryCanSwitchToolsWithoutKeepingTheOldError() = withStore { store ->
-        store.merge(listOf(row("2026-12-02", 3000, "合成小馆")))
+        store.merge(listOf(row("2026-12-02", 1000, "合成小馆"), row("2026-12-03", 2000, "合成小馆")))
         val transport = FakeTransport(listOf(
             FakeTransport.toolCall("ledger_breakdown", """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}"""),
             FakeTransport.toolCall("ledger_summary", """{"period":"this_month","direction":"expense","category":"餐饮"}""", "call_2"),
@@ -508,7 +508,8 @@ class AssistantRuntimeTest {
             .first { it.optString("role") == "tool" }.let { JSONObject(it.getString("content")) }
         // 投影结果在 summary 里：满 10 行时标记可能被截断。
         val summary = payload.getJSONObject("summary")
-        assertEquals(10, summary.getJSONArray("rows").length())
+        assertEquals(10, summary.getInt("rowTotal"))
+        assertEquals("每个商户只有一笔，其金额不出站", 0, summary.getJSONArray("rows").length())
         assertTrue(summary.toString(), summary.optBoolean("truncated"))
     }
 
@@ -673,8 +674,11 @@ class AssistantRuntimeTest {
         // 第一次请求：只有用户问句与工具声明。
         val first = transport.requests[0].toString()
         assertTrue("first=$first", first.contains("这个月花了多少"))
-        // 人设放在 config.systemInstruction，出站时必须补成 system 消息，否则模型没有规则可用。
-        assertTrue("first=$first", first.contains("你是花有谱记账应用的查账助手"))
+        // 核实实际出站的角色、口吻和只读规则，而不是匹配用户问题里的同名词。
+        val system = transport.requests.first().getJSONArray("messages").getJSONObject(0)
+        assertEquals("system", system.getString("role"))
+        assertTrue(system.getString("content").contains("花有谱的只读记账搭子"))
+        assertTrue(system.getString("content").contains("不能新增、修改或删除账单"))
         assertFalse("first=$first", first.contains("秘密商户"))
         assertFalse("first=$first", first.contains("私密备注"))
         assertFalse("first=$first", first.contains("123456"))
@@ -835,7 +839,8 @@ class AssistantRuntimeTest {
     /** 简单金额可只给最终文字，过程文案和不存在的卡片都不能进入用户界面。 */
     @Test
     fun amountQuestionUsesFinalAnswerAndKeepsCarryWithoutCard() = withStore { store ->
-        store.merge(listOf(row("2026-11-02", 1000, "合成外卖", category = "餐饮/外卖"),
+        store.merge(listOf(row("2026-11-02", 600, "合成外卖", category = "餐饮/外卖"),
+            row("2026-11-03", 400, "合成外卖", category = "餐饮/外卖"),
             row("2026-11-02", 2000, "合成咖啡", category = "餐饮/咖啡")))
         assertTrue(store.addCategory(net.ankio.ledger.data.CustomCategory("外卖", Direction.EXPENSE, "餐饮")))
         val args = """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"both","category":"外卖"}"""
@@ -987,6 +992,7 @@ class AssistantRuntimeTest {
                     val choice = JSONObject().put("delta", JSONObject().put("content", part))
                     emit(JSONObject().put("choices", org.json.JSONArray().put(choice)))
                 }
+                emit(streamDone)
             }
         }
         val result = runBlocking {
@@ -1233,6 +1239,96 @@ class AssistantRuntimeTest {
         assertEquals("needs_clarification", result.status)
         assertTrue(result.explanation.contains("哪一类账单"))
         assertTrue(transport.requests.isEmpty())
+    }
+
+    /** 「为什么多了」先给可点基准；点选后按完整月份重算，不拿刚才两笔当整月。 */
+    @Test
+    fun reasonQuestionOffersClickableBaselinesThenComparesWholeMonths() = withStore { store ->
+        store.merge(listOf(
+            // 11 月：2 笔共 200 元；10 月：1 笔 100 元。
+            row("2026-11-03", 12000, "合成餐馆甲"), row("2026-11-20", 8000, "合成餐馆乙"),
+            row("2026-10-05", 10000, "合成餐馆丙"),
+        ))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val carry = JSONObject()
+            .put("from", "2026-11-01").put("through", "2026-11-30")
+            .put("direction", "expense").put("category", "餐饮").put("merchant", "").put("keyword", "")
+            .put("account", "").put("amountMin", JSONObject.NULL).put("amountMax", JSONObject.NULL)
+            .put("tags", org.json.JSONArray()).put("reimbursement", "").put("refund", "")
+            .put("exclude", org.json.JSONArray()).put("state", "").put("sort", "amount").put("limit", 2)
+            .put("referenceKind", "list")
+
+        // 第一问：只出可点基准，不查模型也不出卡。
+        val choices = mutableListOf<JSONObject>()
+        val asked = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了，还能怎么省？",
+                previous = carry, onCard = { throw AssertionError("选基准前不能出比较卡") }, onChoice = { choices += it },
+            )
+        }
+        assertEquals("needs_clarification", asked.status)
+        val choice = choices.single()
+        assertEquals("reason", choice.getString("field"))
+        // 11 月是完整自然月，只给「跟上一个月比」；月均报告只适用于本月至今。
+        assertEquals(1, choice.getJSONArray("candidates").length())
+        assertEquals("跟上一个月比", choice.getJSONArray("candidates").getString(0))
+
+        // 第二问：点选后按 11 月整月对比 10 月整月。
+        val cards = mutableListOf<JSONObject>()
+        val compared = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了，还能怎么省？",
+                previous = carry, selection = JSONObject().put("reason", "跟上一个月比"),
+                onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", compared.status)
+        val card = cards.single()
+        assertEquals("2026-11-01", card.getString("from"))
+        assertEquals("2026-10-01", card.getString("baseFrom"))
+        assertEquals("2026-10-31", card.getString("baseThrough"))
+        assertEquals(20000L, card.getLong("current"))
+        assertEquals(10000L, card.getLong("base"))
+        // 说清差额来自多记了一笔，而不是拿两笔明细当整月。
+        assertTrue(compared.explanation, compared.explanation.contains("100.00 元"))
+        assertTrue(compared.explanation, compared.explanation.contains("笔数从 1 笔变成 2 笔"))
+        assertTrue(compared.explanation, compared.explanation.contains("平均每笔"))
+        assertTrue(compared.explanation, compared.explanation.contains("光凭账单看不出为什么"))
+    }
+
+    /** 不是完整自然月时按等长前段比较，避免把 30 天硬当一个月。 */
+    @Test
+    fun partialRangeComparesEqualLengthPrecedingPeriod() = withStore { store ->
+        store.merge(listOf(row("2026-12-05", 5000, "合成当期"), row("2026-11-28", 2000, "合成基期")))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val carry = JSONObject()
+            .put("from", "2026-12-01").put("through", "2026-12-07")
+            .put("direction", "expense").put("category", "").put("merchant", "").put("keyword", "")
+            .put("account", "").put("amountMin", JSONObject.NULL).put("amountMax", JSONObject.NULL)
+            .put("tags", org.json.JSONArray()).put("reimbursement", "").put("refund", "")
+            .put("exclude", org.json.JSONArray()).put("state", "").put("sort", "latest").put("limit", 2)
+            .put("referenceKind", "list")
+        val choices = mutableListOf<JSONObject>()
+        runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了？",
+                previous = carry, onCard = {}, onChoice = { choices += it },
+            )
+        }
+        val candidates = choices.single().getJSONArray("candidates")
+        // 本月至今可以选月均，也可以选上一个同样长的时段。
+        assertEquals(2, candidates.length())
+        assertEquals("跟上个同样长的时段比", candidates.getString(1))
+        val cards = mutableListOf<JSONObject>()
+        runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了？",
+                previous = carry, selection = JSONObject().put("reason", "跟上个同样长的时段比"),
+                onCard = { cards += it },
+            )
+        }
+        assertEquals("2026-11-24", cards.single().getString("baseFrom"))
+        assertEquals("2026-11-30", cards.single().getString("baseThrough"))
     }
 
     /** 没有周期和基准时在本机澄清，不能让模型替用户挑比较对象。 */
@@ -1526,8 +1622,11 @@ class AssistantRuntimeTest {
                 assertEquals(3, series.length())
                 for (i in 0 until series.length()) {
                     val bucket = series.getJSONObject(i)
-                    assertEquals(setOf("from", "through", "balance"), bucket.keys().asSequence().toSet())
-                    assertEquals(nets[i], bucket.getLong("balance"))
+                    if (i == 2) assertEquals(setOf("from", "through"), bucket.keys().asSequence().toSet())
+                    else {
+                        assertEquals(setOf("from", "through", "balance"), bucket.keys().asSequence().toSet())
+                        assertEquals(nets[i], bucket.getLong("balance"))
+                    }
                 }
             }
         }
@@ -1541,7 +1640,7 @@ class AssistantRuntimeTest {
             row("2026-09-06", 3000, "合成支出"),
             row("2026-10-05", 5000, "合成收入", category = "工资", direction = Direction.INCOME),
             row("2026-10-06", 2000, "合成支出"),
-            row("2026-11-05", 1000, "合成支出"),
+            row("2026-11-05", 600, "合成支出"), row("2026-11-06", 400, "合成支出"),
         ))
         // 固定时钟：last_month 必须落在账本有数据的 11 月，否则换年后测试会因无账单失败。
         val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
@@ -1981,24 +2080,102 @@ class AssistantRuntimeTest {
     }
 
     @Test
-    fun refundTotalIsRejectedBeforeModelCanChooseAnUnfilteredTrend() = withStore { store ->
+    fun refundTotalAsksForTheTimeBasisBeforeAnyModelRequest() = withStore { store ->
         val record = row("2026-11-02", 8000, "合成退款商户")
         val refund = net.ankio.ledger.core.RefundInfo("alipay", 10000, 2000)
         store.merge(listOf(record.copy(bill = record.bill.copy(refund = refund))))
         for (question in listOf("2026 年 11 月退款总额是多少？", "这段时间一共退了多少钱？", "这个月退了多少钱")) {
-            val transport = FakeTransport(listOf(
-                FakeTransport.toolCall("ledger_trend", """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","groupBy":"month"}"""),
-                FakeTransport.text("退款总额是 80 元。"),
-            ))
+            val transport = FakeTransport(listOf(FakeTransport.text("退款总额是 80 元。")))
+            val choices = mutableListOf<JSONObject>()
             val result = runBlocking {
                 AssistantRuntime(AssistantQueryService(store, zone), transport).run(
-                    "https://example.test/v1", "k", "m", question, onCard = {},
+                    "https://example.test/v1", "k", "m", question, onCard = {}, onChoice = { choices += it },
                 )
             }
-            assertEquals(question, "unsupported", result.status)
-            assertTrue(result.explanation.contains("暂不支持汇总退款金额"))
+            assertEquals(question, "needs_clarification", result.status)
+            // 先让用户选口径，不能由模型挑一个时间或拿普通支出顶替。
+            assertEquals("refundKind", choices.single().getString("field"))
+            assertEquals(2, choices.single().getJSONArray("candidates").length())
             assertTrue(transport.requests.isEmpty())
         }
+    }
+
+    /** 两种退款口径分开算：按记录时间是增量，按消费时间是原单累计已退。 */
+    @Test
+    fun refundTotalsDistinguishRecordedIncrementFromConsumedRefund() = withStore { store ->
+        // 11 月消费 100 元，先退 20（11 月记），再退 10（12 月记）。
+        val payment = row("2026-11-02", 10000, "合成退款商户").bill.copy(transactionId = "SYNTH-PAY-1")
+        val capture = Capture(Source.OCR, "shake:com.tencent.mm", "合成付款页面", at("2026-11-02"))
+        store.ingest(capture, payment)
+        store.ingest(capture.copy(text = "合成退款页", receivedAt = at("2026-11-05")),
+            payment.copy(amountCents = 8000, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, 2000)))
+        store.ingest(capture.copy(text = "合成退款页", receivedAt = at("2026-12-03")),
+            payment.copy(amountCents = 7000, refund = net.ankio.ledger.core.RefundInfo("wechat", 10000, 3000)))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+
+        // 11 月按记录时间：只算 11 月记的那 20 元。
+        val november = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "上个月退了多少钱",
+                selection = JSONObject().put("refundKind", "这段时间新记的退款"), onCard = {},
+            )
+        }
+        assertEquals("ok", november.status)
+        assertTrue(november.explanation, november.explanation.contains("20.00 元"))
+
+        // 11 月按消费时间：这笔 11 月消费到现在累计退了 30 元。
+        val consumed = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "上个月退了多少钱",
+                selection = JSONObject().put("refundKind", "这段时间消费后来退的"), onCard = {},
+            )
+        }
+        assertTrue(consumed.explanation, consumed.explanation.contains("30.00 元"))
+    }
+
+    /** 待回款只算已提交的申请；只标记需报销的支出单列，不并进金额。 */
+    @Test
+    fun reimbursementOutstandingSplitsSubmittedClaimsFromMarkedOnlyExpenses() = withStore { store ->
+        val submittedRecord = store.saveEdited(row("2026-11-02", 10000, "合成已提交").copy(requiresReimbursement = true))
+        val draftRecord = store.saveEdited(row("2026-11-03", 6000, "合成草稿单").copy(requiresReimbursement = true))
+        store.saveEdited(row("2026-11-04", 3000, "合成只标记").copy(requiresReimbursement = true))
+        val db = store.writableDatabase
+        val submittedClaim = "11111111-1111-4111-8111-111111111111"
+        val draftClaim = "22222222-2222-4222-8222-222222222222"
+        fun claim(uid: String, submittedAt: Long) = db.execSQL(
+            "INSERT INTO reimbursement_claims(uid,payload) VALUES(?,?)",
+            arrayOf(uid, JSONObject().put("uid", uid).put("title", "合成报销").put("submittedAt", submittedAt).toString()),
+        )
+        fun expense(uid: String, requested: Long) = db.execSQL(
+            "INSERT INTO reimbursement_expenses(record_uid,payload) VALUES(?,?)",
+            arrayOf(uid, JSONObject().put("recordUid", uid).put("requestedCents", requested).toString()),
+        )
+        fun item(recordUid: String, claimUid: String) = db.execSQL(
+            "INSERT INTO reimbursement_items(record_uid,claim_uid) VALUES(?,?)", arrayOf(recordUid, claimUid),
+        )
+        // 已提交：申请 80 元；草稿单：申请 60 元但不该计入；回款 30 元只归已提交那张。
+        claim(submittedClaim, at("2026-11-10"))
+        claim(draftClaim, 0L)
+        expense(submittedRecord.uid, 8000)
+        expense(draftRecord.uid, 6000)
+        item(submittedRecord.uid, submittedClaim)
+        item(draftRecord.uid, draftClaim)
+        db.execSQL(
+            "INSERT INTO reimbursement_repayments(uid,claim_uid,source_uid,amount,received_at,note) VALUES(?,?,?,?,?,?)",
+            arrayOf("33333333-3333-4333-8333-333333333333", submittedClaim, null, 3000L, at("2026-11-20"), ""),
+        )
+
+        val result = runBlocking {
+            AssistantRuntime(AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") },
+                FakeTransport(emptyList())).run(
+                "https://example.test/v1", "k", "m", "还有多少报销没到账？", onCard = {},
+            )
+        }
+        assertEquals("ok", result.status)
+        // 80 - 30 = 50；草稿单的 60 元和只标记的 3000 分都不能并进来。
+        assertTrue(result.explanation, result.explanation.contains("还有 50.00 元没回款"))
+        assertTrue(result.explanation, result.explanation.contains("1 笔只标了需报销"))
+        assertFalse(result.explanation, result.explanation.contains("140.00 元"))
     }
 
     @Test
@@ -2055,7 +2232,7 @@ class AssistantRuntimeTest {
                 error("非空流不得重试")
 
             override fun stream(url: String, apiKey: String, body: JSONObject) = kotlinx.coroutines.flow.flow {
-                emit(JSONObject("""{"choices":[{"delta":{"content":"已成功调高预算","tool_calls":[{"index":0,"id":"call_write","function":{"name":"ledger_set_budget","arguments":"{}"}}]}}]}"""))
+                emit(JSONObject("""{"choices":[{"delta":{"content":"已成功调高预算","tool_calls":[{"index":0,"id":"call_write","function":{"name":"ledger_set_budget","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"""))
             }
         }
         val result = runBlocking {
@@ -2149,18 +2326,18 @@ class AssistantRuntimeTest {
             .put("metric", "both").put("totals", JSONObject()
                 .put("income", 998877L).put("expense", 12345L).put("balance", 986532L)
                 .put("incomeCount", 77).put("expenseCount", 3))
-        val projected = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card).getValue("summary").toString())
+        val projected = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card)).getJSONObject("summary")
         assertEquals(setOf("expense"), projected.getJSONObject("totals").keys().asSequence().toSet())
         val countOnly = JSONObject(card.toString()).put("metric", "count")
-        val countProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", countOnly).getValue("summary").toString())
+        val countProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", countOnly)).getJSONObject("summary")
         // 模型自选 count 不能改变本轮只问金额的口径。
         assertEquals(setOf("expense"), countProjection.getJSONObject("totals").keys().asSequence().toSet())
         val noDirection = JSONObject(card.toString()).apply { remove("direction") }
         val withoutDirection = AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection)
         assertFalse(withoutDirection.containsKey("summary"))
-        val constrainedCount = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "count").getValue("summary").toString())
+        val constrainedCount = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "count")).getJSONObject("summary")
         assertEquals(setOf("expenseCount"), constrainedCount.getJSONObject("totals").keys().asSequence().toSet())
-        val balanceProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection, requiredMetric = "balance").getValue("summary").toString())
+        val balanceProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection, requiredMetric = "balance")).getJSONObject("summary")
         assertEquals(setOf("balance"), balanceProjection.getJSONObject("totals").keys().asSequence().toSet())
         assertEquals("balance", balanceProjection.getString("metric"))
         assertFalse(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "balance").containsKey("summary"))
@@ -2171,8 +2348,9 @@ class AssistantRuntimeTest {
     fun breakdownAndTrendLimitFieldsToRequestedMetric() {
         val row = JSONObject().put("name", "合成商户").put("amount", 3000L).put("count", 2)
         val grouped = JSONObject().put("kind", "breakdown").put("groupBy", "merchant").put("rows", org.json.JSONArray().put(row))
+        // 每期至少两笔才放行金额；只有一笔的期次金额留在手机。
         val bucket = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
-            .put("income", 9000L).put("expense", 3000L).put("incomeCount", 1).put("expenseCount", 2)
+            .put("income", 9000L).put("expense", 3000L).put("incomeCount", 2).put("expenseCount", 2)
         val trend = JSONObject().put("kind", "trend").put("groupBy", "month").put("series", org.json.JSONArray().put(bucket))
         for (metric in listOf("amount", "count", "both")) {
             val breakdown = JSONObject(AssistantOutbound.toolPayload("ledger_breakdown", "ok", grouped, requiredMetric = metric))
@@ -2241,7 +2419,7 @@ class AssistantRuntimeTest {
     /** 并行工具调用必须逐个回 tool 消息，缺一条真实模型会认为没查到而反复重试。 */
     @Test
     fun parallelToolCallsEachGetResultMessage() = withStore { store ->
-        store.merge(listOf(row("2026-11-02", 6600, "秘密商户")))
+        store.merge(listOf(row("2026-11-02", 2600, "秘密商户"), row("2026-11-03", 4000, "秘密商户")))
         val transport = FakeTransport(listOf(
             FakeTransport.toolCalls(
                 "ledger_summary" to """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"amount"}""",

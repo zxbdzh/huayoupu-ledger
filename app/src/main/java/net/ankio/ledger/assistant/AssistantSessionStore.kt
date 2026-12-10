@@ -91,8 +91,11 @@ class AssistantSessionStore(context: Context) {
     }
 
     /** 会话摘要：已摘要的旧轮次不再逐条回放，只保留这段要点。 */
-    @Synchronized fun setSummary(id: String, summary: String, through: Int) {
+    @Synchronized fun setSummary(id: String, summary: String, through: Int, destination: String, expectedThrough: Int) {
         val session = read(id) ?: return
+        val previous = if (session.optString("summaryDestination") == destination) session.optInt("summaryThrough") else 0
+        if (previous != expectedThrough) return
+        session.put("summaryDestination", destination)
         session.put("summary", summary)
         session.put("summaryThrough", through)
         session.put("updatedAt", System.currentTimeMillis())

@@ -25,14 +25,30 @@ class AssistantController(private val app: LedgerApp) {
     private var habitOffer: HabitOffer? = null
     private var habitRequest = 0L
     private var estimateOffer: Pair<String, Int>? = null
+    private var pickedRow: Pair<String, JSONObject>? = null
 
     @Synchronized fun showSession(id: String) {
         if (displayedSession != id) {
             clearHabitOffer()
             estimateOffer = null
+            pickedRow = null
         }
         displayedSession = id
     }
+
+    @Synchronized fun pick(sessionId: String, turn: Int, card: Int, row: Int): String? {
+        val session = sessions.load(sessionId) ?: return "会话不存在"
+        if (displayedSession != sessionId || isRunning || AssistantReferences.snapshotRow(session, turn, card, row) == null) {
+            return "这个选项已失效，请重新选择"
+        }
+        pickedRow = sessionId to JSONObject().put("turn", turn).put("card", card).put("row", row)
+        return null
+    }
+
+    @Synchronized fun recordForRow(sessionId: String, turn: Int, card: Int, row: Int): Long? =
+        sessions.load(sessionId)?.takeIf { displayedSession == sessionId }?.let {
+            AssistantReferences.recordForRow(query, it, turn, card, row)
+        }
 
     @Synchronized fun sessionForPage(id: String): JSONObject? {
         val session = sessions.load(id) ?: return null
@@ -50,6 +66,42 @@ class AssistantController(private val app: LedgerApp) {
         return saved
     }
 
+    /**
+     * 用户勾选一条账单的部分字段后提问。字段值一律从本机快照重新取，
+     * 不信任页面传回的内容；只允许日期、金额、分类、商户四项，且只作用于这一问。
+     */
+    @Synchronized fun askWithEvidence(
+        sessionId: String,
+        question: String,
+        turn: Int,
+        card: Int,
+        row: Int,
+        fields: Set<String>,
+    ): String? {
+        val session = sessions.load(sessionId) ?: return "会话不存在"
+        val snapshot = AssistantReferences.snapshotRow(session, turn, card, row)
+            ?: return "这条账单已变化，请重新查询"
+        val picked = fields.filter { it in EVIDENCE_FIELDS }.toSet()
+        if (picked.isEmpty()) return "请至少勾选一项要发送的内容"
+        val parts = buildList {
+            if ("date" in picked) {
+                val at = snapshot.optLong("occurredAt", 0L)
+                if (at > 0) add("日期 " + java.time.Instant.ofEpochMilli(at)
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString())
+            }
+            if ("amount" in picked) (snapshot.opt("amount") as? Number)?.let { add("金额 ${centsText(it.toLong())} 元") }
+            if ("category" in picked) snapshot.optString("category").takeIf(String::isNotBlank)?.let { add("分类 $it") }
+            if ("merchant" in picked) snapshot.optString("merchant").takeIf(String::isNotBlank)?.let { add("商户 $it") }
+        }
+        if (parts.isEmpty()) return "这条账单没有可发送的内容"
+        return ask(sessionId, question, generated = true, evidence = "用户勾选允许发送的账单：${parts.joinToString("；")}。")
+    }
+
+    private fun centsText(cents: Long): String {
+        val absolute = kotlin.math.abs(cents)
+        return "${if (cents < 0) "−" else ""}%d.%02d".format(absolute / 100, absolute % 100)
+    }
+
     private fun clearHabitOffer() {
         habitRequest++
         habitOffer = null
@@ -63,6 +115,7 @@ class AssistantController(private val app: LedgerApp) {
 
     @Synchronized fun cancel() {
         clearHabitOffer()
+        pickedRow = null
         job?.cancel()
         job = null
         runningSession = null
@@ -70,7 +123,7 @@ class AssistantController(private val app: LedgerApp) {
     }
 
     /** 启动一轮；返回错误文案表示未能开始。[selection] 用于澄清后继续原查询。 */
-    @Synchronized fun ask(sessionId: String, question: String, selection: JSONObject? = null): String? {
+    @Synchronized fun ask(sessionId: String, question: String, selection: JSONObject? = null, generated: Boolean = false, evidence: String? = null): String? {
         val text = question.trim()
         if (text.isEmpty()) return "请输入问题"
         if (text.length > MAX_QUESTION) return "问题过长"
@@ -92,21 +145,36 @@ class AssistantController(private val app: LedgerApp) {
         val (config, service, apiKey) = synchronized(shared) {
             Triple(settings.config(), shared.config(), shared.apiKey())
         }
-        if (!settings.allows(config, service.baseUrl, apiKey)) return "请先在设置中开启账本助手并同意发送对话与统计汇总"
+        if (!settings.allows(config, service.baseUrl, apiKey)) return "请先在助手设置中确认接收地址、手输原话和统计摘要的发送范围"
         if (apiKey == null) return "API Key 无法读取，请重新填写"
+        fun authorized() = synchronized(shared) {
+            val current = settings.config()
+            val now = shared.config()
+            current == config && now.baseUrl == service.baseUrl && now.provider == service.provider &&
+                shared.apiKey() == apiKey && settings.allows(current, service.baseUrl, apiKey)
+        }
+        val client = transport.authorized(::authorized)
         // 自由输入的同意也只绑定最后一轮提议；换话题、拒绝或另起会话后不再沿用。
         val currentSelection = selection ?: replySelection(session, text)
         estimateOffer = null
-        val queryQuestion = if (selection == null &&
+        val queryQuestion = if (currentSelection?.has("reference") == true) {
+            lastTurn(session)?.optJSONObject("choice")?.optString("question").orEmpty()
+        } else if (selection == null &&
             (currentSelection?.has("comparison") == true || currentSelection?.has("estimate") == true)) {
             lastTurn(session)?.let(::clarificationQuestion).orEmpty()
         } else text
+        // 卡片自己的追问自带范围。另选的一行只交给用户接下来亲手输入的问题。
+        val picked = currentSelection?.optJSONObject("reference") ?: pickedRow?.takeIf { !generated && it.first == sessionId }?.second
+        pickedRow = null
+        // 点选、按钮生成的句子和重跑旧问均不能获得「本轮手输原话」权限。
+        val raw = text.takeIf { !generated && currentSelection == null && queryQuestion == text }
         val index = sessions.startTurn(sessionId, text)
         if (index < 0) return "会话不存在"
 
         // 追问继承：取最近一轮已完成查询的条件，条件只在本地使用。
         val previous = lastCarry(session)
-        val (historySummary, history) = history(session)
+        val historySummary = AssistantHistory.summary(session, service.baseUrl)
+        val history = AssistantHistory.replay(session, service.baseUrl)
         val collected = JSONArray()
         val trace = JSONArray()
         // 本轮用于作答的查询条件独立于展示，未选卡也能继续追问。
@@ -120,7 +188,21 @@ class AssistantController(private val app: LedgerApp) {
             // 增量正文按 120ms 节流写回合，页面 300ms 轮询即可看到逐段生成。
             var lastStreamAt = 0L
             val result = try {
-                AssistantRuntime(query, transport, categories()).run(
+                val runtime = AssistantRuntime(query, client, categoryNames = ::categories)
+                val referenced = if (runtime.mayResolveReference(queryQuestion) &&
+                    (currentSelection == null || currentSelection.has("reference"))) {
+                    AssistantReferences.run(query, session, queryQuestion, picked)
+                } else null
+                if (referenced != null) {
+                    referenced.optJSONArray("cards")?.let { cards ->
+                        for (i in 0 until cards.length()) collected.put(cards.getJSONObject(i))
+                    }
+                    carry = referenced.optJSONObject("carry")
+                    choice = referenced.optJSONObject("choice")
+                    AssistantResult(referenced.getString("status"), referenced.optString("explanation"))
+                } else runtime.run(
+                    rawQuestion = raw,
+                    evidence = evidence,
                     baseUrl = service.baseUrl,
                     apiKey = apiKey,
                     model = config.model,
@@ -173,7 +255,8 @@ class AssistantController(private val app: LedgerApp) {
                 // 取消后可能已经启动新一轮，旧任务不能覆盖历史或清除新任务状态。
                 if (job !== runningJob || runningJob?.isCancelled == true) return@launch
                 sessions.finishTurn(sessionId, index, JSONObject()
-                    .put("question", text)
+                    .put("question", text).put("source", if (raw == null) "action" else "typed")
+                    .put("destination", service.baseUrl)
                     // 用户的补充短句照常展示，后续澄清仍使用最初的查询问句。
                     .apply { if (queryQuestion != text) put("queryQuestion", queryQuestion) }
                     .put("state", state)
@@ -195,7 +278,7 @@ class AssistantController(private val app: LedgerApp) {
             }
             app.changed()
             // 历史超预算时在后台压成要点，失败不影响已经给出的回答。
-            maybeCompact(sessionId)
+            maybeCompact(sessionId, service.baseUrl, apiKey, config.model, client, ::authorized)
         }
         app.changed()
         return null
@@ -232,8 +315,8 @@ class AssistantController(private val app: LedgerApp) {
         if (last.optString("state") != "completed" || choice.optString("field") != field ||
             (0 until candidates.length()).none { candidates.optString(it) == value }) return "这个选择已失效，请重新提问"
         val selected = choiceSelection(choice, value) ?: return "不支持的澄清字段"
-        val question = if (field == "advice") value else clarificationQuestion(last)
-        return ask(sessionId, question, selected)
+        val question = if (field == "advice" || field == "reference") value else clarificationQuestion(last)
+        return ask(sessionId, question, selected, generated = true)
     }
 
     private fun finishLocalTurn(sessionId: String, question: String, answer: String): String? {
@@ -261,6 +344,14 @@ class AssistantController(private val app: LedgerApp) {
             choice.optString("comparison").takeIf(String::isNotBlank)?.let { put("comparison", it) }
         }
         "comparison" -> JSONObject().put("comparison", value)
+        // 用户点选「为什么多了」的基准：只带回选了哪种，范围仍用上一轮已确认的条件。
+        "reason" -> JSONObject().put("reason", value)
+        // 退款两种口径只回传选择，金额始终由本机重算。
+        "refundKind" -> JSONObject().put("refundKind", value)
+        "reference" -> choice.optJSONArray("candidates")?.let { candidates ->
+            val index = (0 until candidates.length()).singleOrNull { candidates.optString(it) == value } ?: return@let null
+            choice.optJSONArray("refs")?.optJSONObject(index)?.let { JSONObject().put("reference", it) }
+        }
         "estimate" -> if (value in AssistantQueryService.ESTIMATE_CHOICES && choice.optJSONObject("estimateArgs") != null) {
             JSONObject().put("estimate", value).put("estimateTool", choice.optString("estimateTool"))
                 .put("estimateArgs", JSONObject(choice.getJSONObject("estimateArgs").toString()))
@@ -276,6 +367,7 @@ class AssistantController(private val app: LedgerApp) {
         val choice = last.optJSONObject("choice") ?: return null
         val reply = text.trim().trimEnd('。', '！', '!', '？', '?')
         return when (choice.optString("field")) {
+            "reference" -> choiceSelection(choice, reply)
             "estimate" -> {
                 val index = (session.optJSONArray("turns")?.length() ?: 0) - 1
                 if (estimateOffer != (session.optString("id") to index)) return null
@@ -319,6 +411,7 @@ class AssistantController(private val app: LedgerApp) {
     /** 把底层异常翻译成用户能照着处理的一句话，不回显上游正文。 */
     private fun failureText(error: Exception): String = when (error) {
         is AssistantHttpException -> when (error.code) {
+            in 300..399 -> "模型服务要求跳转，请核对最终地址并重新授权"
             401, 403 -> "模型服务拒绝访问，请检查 API Key"
             404 -> "服务地址或模型名不对，请到 AI 设置中核对"
             408 -> "模型服务响应超时，请重试"
@@ -326,6 +419,7 @@ class AssistantController(private val app: LedgerApp) {
             in 500..599 -> "模型服务暂时不可用，稍后再试"
             else -> "模型服务返回错误（HTTP ${error.code}）"
         }
+        is AssistantAuthorizationException -> "发送授权已失效，请重新确认接收地址和发送范围"
         is AssistantServiceException -> "模型服务返回错误，请稍后重试"
         is AssistantProtocolException -> "返回内容无法识别，请检查 API 地址是否以 /v1 结尾"
         is com.google.adk.kt.agents.LlmCallsLimitExceededException ->
@@ -344,59 +438,21 @@ class AssistantController(private val app: LedgerApp) {
         return (error.javaClass.simpleName + if (at.isBlank()) "" else " @ $at").take(80)
     }
 
-    /** 可回放上下文：会话摘要 + 预算内最近的问句；更早的轮次已压成要点。 */
-    private fun history(session: JSONObject): Pair<String?, List<Pair<String, String>>> {
-        val turns = session.optJSONArray("turns") ?: return null to emptyList()
-        val summary = session.optString("summary").takeIf { it.isNotBlank() }
-        val from = session.optInt("summaryThrough", 0).coerceIn(0, turns.length())
-        val recent = (from until turns.length()).mapNotNull { index ->
-            val turn = turns.optJSONObject(index) ?: return@mapNotNull null
-            val question = turn.optString("question").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            question to turn.optString("status", "ok")
-        }
-        // 从最近往前累加，超出预算的更早轮次交给摘要，不再逐条回放。
-        var used = 0
-        val kept = ArrayDeque<Pair<String, String>>()
-        for (item in recent.asReversed()) {
-            val cost = item.first.length + item.second.length
-            if (used + cost > HISTORY_CHAR_BUDGET) break
-            used += cost
-            kept.addFirst(item)
-        }
-        return summary to kept.toList()
-    }
-
-    /** 历史超出预算时把最早一半轮次压成要点；失败保留原文，不影响本轮回答。 */
-    private fun maybeCompact(sessionId: String) {
-        val session = sessions.load(sessionId) ?: return
-        val turns = session.optJSONArray("turns") ?: return
-        val from = session.optInt("summaryThrough", 0).coerceIn(0, turns.length())
-        val pending = (from until turns.length()).mapNotNull { index ->
-            turns.optJSONObject(index)?.optString("question")?.takeIf { it.isNotBlank() }
-        }
-        if (pending.size < 4 || pending.sumOf { it.length } <= HISTORY_CHAR_BUDGET) return
-        val batch = pending.take(maxOf(1, pending.size / 2))
-        val previous = session.optString("summary").takeIf { it.isNotBlank() }
-        val config = settings.config()
-        val service = app.visionSettings.config()
-        val apiKey = app.visionSettings.apiKey() ?: return
-        val client = transport
-        if (config.model.isBlank() || service.baseUrl.isBlank()) return
-        val endpoint = service.baseUrl.trimEnd('/') + "/chat/completions"
+    /** 历史整理与前台请求共用绑定目的地的传输，永远不用已获本轮授权的原始问句。
+     * 已发任务可能晚到；仅在原授权仍有效、原摘要位置未变化时更新。
+     */
+    private fun maybeCompact(sessionId: String, destination: String, key: String, model: String,
+                             client: AssistantTransport, authorized: () -> Boolean) {
+        val snapshot = sessions.load(sessionId) ?: return
+        val batch = AssistantHistory.compaction(snapshot, destination) ?: return
         app.scope.launch {
-            // 摘要只发送问句本身，明细和金额始终留在本机。
             runCatching {
-                val body = JSONObject().put("model", config.model).put("temperature", 0)
-                    .put("messages", org.json.JSONArray()
-                        .put(JSONObject().put("role", "system").put("content", SUMMARY_PROMPT))
-                        .put(JSONObject().put("role", "user").put("content", buildString {
-                            if (previous != null) appendLine("已有要点：$previous")
-                            batch.forEach { appendLine("- $it") }
-                        })))
-                val response = client.complete(endpoint, apiKey, body)
-                val text = response.getJSONArray("choices").getJSONObject(0)
-                    .getJSONObject("message").optString("content").trim()
-                if (text.isNotEmpty()) sessions.setSummary(sessionId, text, from + batch.size)
+                if (!authorized() || sessions.load(sessionId) == null) return@launch
+                val response = client.complete(destination.trimEnd('/') + "/chat/completions", key, batch.body(model))
+                val text = response.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content").trim()
+                if (text.isNotEmpty() && authorized()) {
+                    sessions.setSummary(sessionId, AssistantHistory.sanitizeSummary(text), batch.end, destination, batch.start)
+                }
             }
         }
     }
@@ -429,9 +485,8 @@ class AssistantController(private val app: LedgerApp) {
 
     private companion object {
         const val MAX_QUESTION = 500
-        /** 回放历史约 8000 字，超过就摘要；比模型窗口保守得多。 */
-        const val HISTORY_CHAR_BUDGET = 8000
-        const val SUMMARY_PROMPT = "把下面的查账问题压成 3 条以内要点，保留时间和范围，不要编造金额。"
+        /** 按次证据只允许这四项；备注、截图、账单编号始终留在手机。 */
+        val EVIDENCE_FIELDS = setOf("date", "amount", "category", "merchant")
         val HABIT_CHOICES = listOf("记住商户", "这次不记")
         val REMEMBERED_MERCHANTS = Regex("(?:查看|列出)?(?:你)?(?:已经|已)?记住的商户(?:有哪些|是什么)?|你记住了哪些商户")
     }

@@ -1,16 +1,9 @@
 package net.ankio.ledger.assistant
 
-import com.google.adk.kt.agents.RunConfig
-import com.google.adk.kt.agents.StreamingMode
-import com.google.adk.kt.sessions.SessionKey
-import com.google.adk.kt.types.Content
-import com.google.adk.kt.types.Part
 import net.ankio.ledger.data.CategoryCatalog
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.time.LocalDate
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 一轮运行的结果；卡片已在运行过程中通过回调交给本地页面。 */
@@ -25,14 +18,14 @@ data class AssistantResult(
 )
 
 /**
- * 一轮对话的编排：构造 Agent、限定预算、收集本地卡片、把纯文本解释回传。
- * 每轮使用独立 ADK 会话，历史只以“用户问题 + 受控状态”的摘要重新注入。
+ * 每问独立运行；读账时保留本机证据，生活对话只使用本次授权的原话。
  */
 class AssistantRuntime(
     private val queryService: AssistantQueryService,
     private val transport: AssistantTransport,
     /** 本机分类名（含自定义），用于识别问题是否带来了新主题。 */
-    private val knownCategories: Set<String> = emptySet(),
+    knownCategories: Set<String> = emptySet(),
+    private val categoryNames: () -> Set<String> = { knownCategories },
 ) {
     suspend fun run(
         baseUrl: String,
@@ -56,6 +49,10 @@ class AssistantRuntime(
         onTrace: (org.json.JSONArray) -> Unit = {},
         /** 流式增量正文，仅用于界面边生成边显示。 */
         onDelta: (String) -> Unit = {},
+        /** 仅由本机输入栏在本轮原话授权有效时传入，卡片点击和历史回放始终不传。 */
+        rawQuestion: String? = null,
+        /** 用户本次勾选允许发送的账单字段；只在这一问原样出站，不进入历史或下一问。 */
+        evidence: String? = null,
     ): AssistantResult {
         val intent = question.trim()
         // 文字处理不授权查账，先于历史继承处理；回复也明确说明本次没有查询。
@@ -63,15 +60,28 @@ class AssistantRuntime(
             return AssistantResult("ok", "我目前可以查询和解释本机账单，暂不处理词句释义、翻译或改写。这次没有查询账单。要查账时，请直接告诉我时间和范围。")
         }
         if (CAPABILITY_QUESTION.matches(intent.trimEnd('？', '?', '。', '！', '!'))) {
-            return AssistantResult("ok", CAPABILITY_ANSWER)
+            val introduction = if ("是谁" in intent || "叫什么" in intent) "我是${AssistantPrompt.NAME}，花有谱的记账搭子。" else CAPABILITY_ANSWER
+            return AssistantResult("ok", introduction)
         }
         // 只忽略句尾礼貌语，避免带额外操作的请求也被当成状态核对。
         val statusIntent = STATUS_POLITE_SUFFIX.replace(intent, "").trimEnd()
-        if (WRITE_REQUEST.containsMatchIn(intent) && !READ_STATUS_REQUEST.containsMatchIn(statusIntent) &&
-            !HYPOTHETICAL_REQUEST.containsMatchIn(intent)) return writeRefusal()
-        // 先识别明确的退款汇总问题，否则模型漏传退款条件会拿普通支出作答。
+        if (requestsWrite(intent, statusIntent)) return writeRefusal()
+        // 退款和报销的金额都由本机算：模型拿不到这些数，也不能拿普通支出顶替。
         if (REFUND_TOTAL_REQUEST.containsMatchIn(intent)) {
-            return AssistantResult(status = "unsupported", explanation = "暂不支持汇总退款金额，可查询退款账单明细。")
+            val chosen = selection?.optString("refundKind").orEmpty()
+            if (chosen !in REFUND_CHOICES) {
+                onChoice(JSONObject().put("field", "refundKind")
+                    .put("candidates", org.json.JSONArray(REFUND_CHOICES)))
+                return AssistantResult(
+                    "needs_clarification",
+                    "退款有两种算法：看钱是哪天记进来的，或者看原来那笔消费是哪天的。",
+                )
+            }
+            val period = REFUND_PERIODS.entries.firstOrNull { intent.contains(it.key) }?.value ?: "this_month"
+            return AssistantResult("ok", refundAnswer(queryService.refundSummary(JSONObject().put("period", period)), chosen))
+        }
+        if (REIMBURSEMENT_OUTSTANDING.containsMatchIn(intent)) {
+            return AssistantResult("ok", reimbursementAnswer(queryService.reimbursementOutstanding()))
         }
         // 选择与依据均由 Controller 从当前会话最后一轮取回，不交给模型推断授权。
         if (selection?.optString("advice") in ADVICE_CHOICES) selection?.optJSONObject("adviceEvidence")?.let { evidence ->
@@ -100,6 +110,27 @@ class AssistantRuntime(
             onChoice(JSONObject().put("field", "comparison").put("candidates", org.json.JSONArray(COMPARISON_CHOICES)))
             return AssistantResult("needs_clarification", "想拿哪段时间来比较？可以跟上月同期比，也可以跟前三个月同期的平均水平比。")
         }
+        if (THANKS.matches(intent)) return AssistantResult("ok", "不客气。")
+        // 明细样本不能解释整段涨跌：给可点基准，点选后按完整期间核对。
+        if (previous?.optString("referenceKind") == "list" && UNCLEAR_REASON.containsMatchIn(intent) &&
+            !EXPLICIT_BASELINE.containsMatchIn(intent) && selection?.has("comparison") != true &&
+            selection?.has("reason") != true) {
+            val baselines = reasonBaselines(previous)
+            if (baselines.isNotEmpty()) {
+                onChoice(JSONObject().put("field", "reason")
+                    .put("candidates", org.json.JSONArray(baselines.map { it.first })))
+                return AssistantResult(
+                    "needs_clarification",
+                    "刚才列的是几笔明细，看不出整段涨跌。",
+                )
+            }
+        }
+        // optString 缺字段时返回空串，必须先排除，否则任何澄清选择都会被当成选了基准。
+        selection?.optString("reason")?.takeIf { it.isNotBlank() }?.let { kind ->
+            if (previous != null) return compareWholePeriod(kind, previous, question, onCard, onCarry, onChoice)
+        }
+        val explicitRead = rawQuestion == null || selection != null || wantsLedgerRead(intent, previous)
+        if (!explicitRead && rawQuestion != null) return conversation(baseUrl, apiKey, model, rawQuestion)
         val redaction = AssistantRedaction()
         return try {
             val toolsUsed = AtomicInteger(0)
@@ -321,16 +352,12 @@ class AssistantRuntime(
                 "\n本轮用户询问常去商户，使用 ledger_breakdown 按 merchant 分组，正文末尾用 [[cards:breakdown]]。"
             } else ""
             val declarations = AssistantTools.declarations()
-            val style = if (canUseStyle) when (answerStyle()) {
-                "brief" -> "\n回答偏好：先给结论，正文尽量简短。"
-                "detailed" -> "\n回答偏好：说明结论、期间和已知依据。"
-                else -> ""
-            } else ""
-            val system = instruction + style +
+            val system = instruction +
                 "\n本机今天：${queryService.currentDate()}。相对日期用工具周期参数，明确日期以用户原问为准。"
             val loop = AssistantLoop(
                 transport, baseUrl, apiKey, model, tools, declarations, redaction, MAX_LLM_CALLS, metric,
-                onDelta = onDelta,
+                onDelta = onDelta, rawQuestion = rawQuestion, evidenceText = evidence,
+                answerStyle = { if (canUseStyle) answerStyle() else "" },
                 completionFeedback = {
                     // 用户问题里的子目标逐项核对：模型准备结束时仍缺项，只补一次具体反馈，工具仍由模型自己选。
                     val goals = buildList {
@@ -343,13 +370,13 @@ class AssistantRuntime(
                     }
                     val missing = goals.filter { !it.second() }.map { it.first }
                     if (missing.isNotEmpty() && failures.none { it.status == "invalid_filter" } &&
-                        toolsUsed.get() in 1 until MAX_TOOL_CALLS) {
+                        (toolsUsed.get() in 1 until MAX_TOOL_CALLS || rawQuestion != null && toolsUsed.get() == 0)) {
                         "这次还缺：${missing.joinToString("、")}。请分别用合适的工具查完再回答，不能用已查到的结果代替；确实查不到时说明原因。" +
                             if (failures.isNotEmpty()) "不支持的范围可以说明，但不能代替缺的项。" else ""
                     } else null
                 },
             )
-            val prompt = replay(history, question, needsContext, redaction, historySummary) +
+            val prompt = replay(history, if (rawQuestion == null) question else "", needsContext, redaction, historySummary) +
                 if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。"
                 else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
                 else ""
@@ -373,7 +400,7 @@ class AssistantRuntime(
                 if (failure != null) return AssistantResult(status = failure.status, explanation = failure.message)
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
-                    return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
+                    return AssistantResult("failed", error = error, detail = "EventError")
                 }
                 // 逐月正文与证据采用同一查询结果，不能因模型漏列月份或卡片标记而丢失。
                 // 多目标（逐月 + 预算对比）以逐月为准，缺口在正文里说明，不因问句含比较词就丢掉逐月结果。
@@ -437,7 +464,10 @@ class AssistantRuntime(
                     } else {
                         val marker = text.lineSequence().lastOrNull()?.trim().orEmpty()
                         val selected = CARD_MARKER.matchEntire(marker)?.groupValues?.get(1)?.split(',')?.map(String::trim).orEmpty()
-                        val selectedCards = if ("none" in selected) emptyList() else selected.distinct().mapNotNull(cards::get).take(MAX_CARDS)
+                        // 用户明确要排行时，后续的「第一类」必须有实际展示过的排序依据。
+                        val selectedCards = if (RANKING_REQUEST.containsMatchIn(intent) && cards["breakdown"] != null) {
+                            listOf(cards.getValue("breakdown"))
+                        } else if ("none" in selected) emptyList() else selected.distinct().mapNotNull(cards::get).take(MAX_CARDS)
                         selectedCards.forEach(onCard)
                         if (intentForMerchantHabit) {
                             selectedCards.firstOrNull { it.optString("groupBy") == "merchant" }?.let { card ->
@@ -472,6 +502,33 @@ class AssistantRuntime(
         } finally {
             redaction.close()
         }
+    }
+
+    /** 闲聊不注册查账工具，也不把账本卡片或上轮数值加进上下文。 */
+    private suspend fun conversation(baseUrl: String, key: String, model: String, text: String): AssistantResult =
+        AssistantRedaction().use { redaction ->
+            val loop = AssistantLoop(transport, baseUrl, key, model, emptyList(), emptyList(), redaction, 1, "none", rawQuestion = text)
+            val reply = withTimeout(TIMEOUT_MS) { loop.run(
+                "你叫${AssistantPrompt.NAME}，是花有谱的记账搭子。用日常中文回应对方刚提到的事情。比如用户说搬家开销有点乱，可以接「搬家时零碎开销容易混在一起，想先理哪一块？」这只是口吻示例。" +
+                    "对方在倾诉时可以只接一句，不必总用问题收尾。别替对方判断心情、评价消费或硬转到查账。" +
+                    "这轮没有读账，只根据对方主动说出的情况接话，不声称看过账单、查到金额或完成操作。", "",
+            ) }
+            when {
+                reply.error != null -> AssistantResult("failed", error = reply.error)
+                reply.unsupportedTool || reply.text.isBlank() || WRITE_SUCCESS.containsMatchIn(reply.text) ||
+                    LEDGER_CLAIM.containsMatchIn(reply.text) -> AssistantResult("ok", "可以一起梳理。你想先聊聊最近的情况，还是看看哪段时间的开销？")
+                else -> AssistantResult("ok", reply.text.trim())
+            }
+        }
+
+    private fun wantsLedgerRead(text: String, previous: JSONObject?): Boolean {
+        if (isFollowUp(text) && previous != null && !SOCIAL_TURN.containsMatchIn(text) &&
+            (namesTime(text) || LEDGER_QUESTION.containsMatchIn(text) || CASH_SUBJECT.containsMatchIn(text) ||
+                text.startsWith("刚才") || text.startsWith("上一"))) return true
+        val ledgerSubject = LEDGER_QUESTION.containsMatchIn(text) || CASH_SUBJECT.containsMatchIn(text)
+        return READ_INTENT.containsMatchIn(text) || isContentQuestion(text) && CONTENT_QUERY.containsMatchIn(text) ||
+            ledgerSubject && (QUERY_VERB.containsMatchIn(text) || METRIC_QUERY.containsMatchIn(text) ||
+            namesTime(text) && !SOCIAL_TURN.containsMatchIn(text))
     }
 
     private data class QueryFailure(val status: String, val message: String, val scope: JSONObject? = null)
@@ -539,6 +596,117 @@ class AssistantRuntime(
         }
         return values(actual, "tags").containsAll(values(before, "tags")) &&
             values(actual, "exclude").containsAll(values(before, "exclude"))
+    }
+
+    /** 「为什么多了」的候选基准：只在能算准时给出，标签直接说清跟哪段比。 */
+    private fun reasonBaselines(previous: JSONObject): List<Pair<String, String>> {
+        val from = runCatching { LocalDate.parse(previous.optString("from")) }.getOrNull() ?: return emptyList()
+        val through = runCatching { LocalDate.parse(previous.optString("through")) }.getOrNull() ?: return emptyList()
+        if (through < from) return emptyList()
+        val today = queryService.currentDate()
+        return buildList {
+            // 月均报告只适用于「本月至今」，其他范围不给这个选项，免得点了才报错。
+            if (from == today.withDayOfMonth(1) && through == today) {
+                add("跟前三个月同期月均比" to REASON_THREE_MONTHS)
+            }
+            add((if (isWholeMonth(from, through)) "跟上一个月比" else "跟上个同样长的时段比") to REASON_PREVIOUS)
+        }
+    }
+
+    private fun isWholeMonth(from: LocalDate, through: LocalDate): Boolean =
+        from.dayOfMonth == 1 && through == from.withDayOfMonth(from.lengthOfMonth())
+
+    /** 上一期：整月取上一个完整月，其余取紧邻的等长区间。 */
+    private fun precedingPeriod(from: LocalDate, through: LocalDate): Pair<LocalDate, LocalDate> =
+        if (isWholeMonth(from, through)) {
+            from.minusMonths(1) to from.minusDays(1)
+        } else {
+            from.minusDays(java.time.temporal.ChronoUnit.DAYS.between(from, through) + 1) to from.minusDays(1)
+        }
+
+    /** 用户点选基准后，按上一轮已确认的完整范围重算，不沿用刚才那几笔明细样本。 */
+    private fun compareWholePeriod(
+        kind: String,
+        previous: JSONObject,
+        question: String,
+        onCard: (JSONObject) -> Unit,
+        onCarry: (JSONObject) -> Unit,
+        onChoice: (JSONObject) -> Unit,
+    ): AssistantResult {
+        val from = runCatching { LocalDate.parse(previous.optString("from")) }.getOrNull()
+            ?: return AssistantResult("needs_clarification", "上一轮的统计范围不清楚，请重新说一次想比较的时段。")
+        val through = runCatching { LocalDate.parse(previous.optString("through")) }.getOrNull()
+            ?: return AssistantResult("needs_clarification", "上一轮的统计范围不清楚，请重新说一次想比较的时段。")
+        val metric = if (previous.optString("metric") == "count") "count" else "amount"
+        val args = JSONObject(previous.toString()).apply {
+            // 只保留用户确认过的筛选；排序、条数和旧基期不能带进这次对比。
+            listOf("reset", "baseline", "baseFrom", "baseThrough", "sort", "limit", "referenceKind").forEach(::remove)
+            put("from", from.toString()).put("through", through.toString()).put("metric", metric)
+            if (kind == REASON_THREE_MONTHS) {
+                put("baseline", "recent_three_months")
+            } else {
+                precedingPeriod(from, through).let {
+                    put("baseFrom", it.first.toString()).put("baseThrough", it.second.toString())
+                }
+            }
+        }
+        val result = queryService.execute("ledger_compare", args)
+        val status = result.optString("status")
+        if (status != "ok") {
+            if (status == "needs_clarification") onChoice(result)
+            return AssistantResult(status, result.optString("message").ifBlank { "这段时间没有可比较的账单。" })
+        }
+        val card = result.getJSONObject("card")
+        onCarry(JSONObject(card.getJSONObject("detail").getJSONObject("carry").toString()).put("metric", metric))
+        onCard(card)
+        offerAdvice(card, onChoice)
+        return AssistantResult("ok", comparisonAnswer(card, question) + changeComposition(card))
+    }
+
+    /** 差额来自「多记了几次」还是「每次更贵」：两个数都取自同一张对比卡。 */
+    private fun changeComposition(card: JSONObject): String {
+        if (card.optString("metric") == "count") return ""
+        val currentCount = card.optInt("currentCount")
+        val baseCount = card.optInt("baseCount")
+        val current = card.optLong("current")
+        val base = card.optLong("base")
+        if (currentCount <= 0 || baseCount <= 0 || base <= 0) return ""
+        val currentAverage = current / currentCount
+        val baseAverage = base / baseCount
+        val countText = if (currentCount == baseCount) "笔数没变，还是 $currentCount 笔"
+            else "笔数从 $baseCount 笔变成 $currentCount 笔"
+        val averageText = if (currentAverage == baseAverage) "平均每笔一样，都是 ${centsToText(currentAverage)} 元"
+            else "平均每笔从 ${centsToText(baseAverage)} 元变成 ${centsToText(currentAverage)} 元"
+        return "$countText，$averageText。"
+    }
+
+    /** 退款按哪种时间算：数字只在本机，措辞要把口径说清。 */
+    private fun refundAnswer(summary: JSONObject, kind: String): String {
+        val range = spokenRange(summary.getString("from"), summary.getString("through"))
+        return if (kind == REFUND_CHOICES[0]) {
+            val count = summary.getInt("recordedCount")
+            if (count == 0) "$range 没有新记录的退款。"
+            else "$range 新记录了 $count 次退款，共 ${centsToText(summary.getLong("recordedCents"))} 元。"
+        } else {
+            val count = summary.getInt("consumedCount")
+            if (count == 0) "$range 消费的账单还没有退款记录。"
+            else "$range 消费的账单里，$count 笔有退款，累计退了 ${centsToText(summary.getLong("consumedCents"))} 元。"
+        }
+    }
+
+    /** 待回款只算有申请依据的部分；只标记需报销的支出单列，不能并进金额。 */
+    private fun reimbursementAnswer(summary: JSONObject): String {
+        val claimCount = summary.getInt("claimCount")
+        val head = if (claimCount == 0) {
+            "还没有已提交的报销申请。"
+        } else {
+            val claim = centsToText(summary.getLong("claimCents"))
+            val received = centsToText(summary.getLong("receivedCents"))
+            val outstanding = centsToText(summary.getLong("outstandingCents"))
+            "已提交的报销里，申请 $claim 元，已回 $received 元，还有 $outstanding 元没回款。"
+        }
+        val marked = summary.getInt("markedOnlyCount")
+        return head + if (marked == 0) "" else "另有 $marked 笔只标了需报销、还没提交申请，进度未知。"
     }
 
     private fun compareLastQueryThisMonth(
@@ -816,11 +984,11 @@ class AssistantRuntime(
         if ((history.isEmpty() && summary == null) || !followUp) return redaction.mask(question)
         val recent = history
         return buildString {
-            if (summary != null) appendLine("更早对话要点：${redaction.mask(summary)}")
+            if (summary != null) appendLine("更早对话要点：${redaction.mask(redaction.maskHistory(summary))}")
             if (recent.isNotEmpty()) appendLine("最近对话（仅供理解追问，不包含任何金额数据）：")
             for ((q, status) in recent) appendLine("- 用户：${redaction.mask(redaction.maskHistory(q))}（结果：$status）")
             appendLine()
-            append("本轮问题：${redaction.mask(question)}")
+            if (question.isNotEmpty()) append("本轮问题：${redaction.mask(question)}")
         }
     }
 
@@ -842,7 +1010,7 @@ class AssistantRuntime(
     private val topicNames: List<String> by lazy {
         val builtIn = (CategoryCatalog.expense + CategoryCatalog.income)
             .flatMap { group -> listOf(group.name) + group.children }
-        val custom = knownCategories.flatMap { listOf(it, it.substringAfterLast('/')) }
+        val custom = categoryNames().flatMap { listOf(it, it.substringAfterLast('/')) }
         (builtIn + custom).filter { it.length >= 2 }.distinct()
     }
 
@@ -959,7 +1127,27 @@ class AssistantRuntime(
         return targets
     }
 
+    internal fun mayResolveReference(question: String): Boolean {
+        val text = question.trim()
+        return !THANKS.matches(text) && !SOCIAL_TURN.containsMatchIn(text) && !TEXT_TASK.containsMatchIn(text) &&
+            !CAPABILITY_QUESTION.matches(text.trimEnd('？', '?', '。', '！', '!')) &&
+            !requestsWrite(text, STATUS_POLITE_SUFFIX.replace(text, "").trimEnd())
+    }
+
     private companion object {
+        private fun requestsWrite(text: String, statusText: String): Boolean =
+            WRITE_REQUEST.containsMatchIn(text) && !READ_STATUS_REQUEST.containsMatchIn(statusText) &&
+                !HYPOTHETICAL_REQUEST.containsMatchIn(text)
+
+        private val UNCLEAR_REASON = Regex("(?:为什么|为啥|怎么会).{0,6}(?:多了|少了|涨了|降了|变多|变少)")
+        private val THANKS = Regex("(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你)?|辛苦了)[。！!～~]*")
+        private val READ_INTENT = Regex("查[账帐]|明细|流水|排行|走势|几笔|报销进度|是否到账|常去.{0,5}(?:商户|店)|花得?最多|花(?:了|费)?多少|还剩多少|花在(?:哪|哪里)|(?:哪类|哪一类|哪家店).{0,8}(?:多|贵|高)")
+        private val CASH_SUBJECT = Regex("花费|花销|开销|开支|花钱|花得|花的|账本|账户|商户|消费|餐饮|咖啡|打车|外卖")
+        private val QUERY_VERB = Regex("查一下|查查|帮我(?:查|看|核对)|看一下|看看|核对|分析|梳理")
+        private val METRIC_QUERY = Regex("多少|最多|最大|合计|差额|哪家|哪类|哪些|上升|下降|对比|比上|省了|剩下")
+        private val CONTENT_QUERY = Regex("什么|哪些|哪家|几次|是不是")
+        private val SOCIAL_TURN = Regex("感觉|担心|焦虑|压力|想聊|有点乱|心情|辛苦|搬家")
+        val LEDGER_CLAIM = Regex("(?:你的账本显示|根据你的账单|查到你|已查到|你[^。！？\\n]{0,16}(?:花了|支出|收入|余额|用了)[^。！？\\n]{0,6}[0-9])")
         val STATUS_POLITE_SUFFIX = Regex("[，,。！？?]\\s*(?:谢谢(?:你)?|多谢|感谢(?:你)?)[。！!]?$")
         // 「确认退款是否已入账」是在核对状态，即使句首含有确认，也应继续只读查询。
         val READ_STATUS_REQUEST = Regex(
@@ -1013,6 +1201,22 @@ class AssistantRuntime(
         val REASON_QUESTION = Regex("为什么|为啥|什么原因|怎么会|是不是因为|是因为")
         val MONTH_CHANGE_REASON = Regex("(?:为什么|为啥|怎么会)\\s*(?:这个月|本月)\\s*(?:多|少)了[吗呢嘛]?[？?。！!]*")
         val COMPARISON_CHOICES = listOf("本月至今与上月同期", "本月至今与前三个月同期月均")
+        // 「为什么多了」的两种基准；值只在本机使用，不进入出站内容。
+        const val REASON_PREVIOUS = "previous"
+        const val REASON_THREE_MONTHS = "three_months"
+        // 退款两种口径与常见周期说法；两者都只在本机解析，不交给模型。
+        val REFUND_CHOICES = listOf("这段时间新记的退款", "这段时间消费后来退的")
+        private val REFUND_PERIODS = linkedMapOf(
+            "今天" to "today", "昨天" to "yesterday", "这周" to "this_week", "本周" to "this_week",
+            "上周" to "last_week", "这个月" to "this_month", "本月" to "this_month", "上个月" to "last_month",
+            "上月" to "last_month", "这季度" to "this_quarter", "本季度" to "this_quarter",
+            "上季度" to "last_quarter", "今年" to "this_year", "去年" to "last_year",
+        )
+        private val REIMBURSEMENT_OUTSTANDING = Regex(
+            "(?:报销|回款).{0,8}(?:没报|未报|没到账|未到账|没下来|待回款|还差)" +
+                "|(?:还有|还剩|剩下).{0,6}(?:多少|几笔).{0,8}(?:没报|未报|没到账|未到账|待回款)" +
+                "|待回款(?:多少|金额)",
+        )
         val ADVICE_CHOICES = listOf("想听建议", "只看事实")
         val VAGUE_COMPARISON = Regex("(?:最近|近期|这阵子|这段时间).*?(?:花得?多(?!少)|花多(?!少)|花费多(?!少)|支出多(?!少)|开销大)")
         val EXPLICIT_BASELINE = Regex("(?:和|与|比|对比).*(?:上月|上个月|前三个月|去年|预算|限额)")

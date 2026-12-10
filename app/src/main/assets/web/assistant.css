@@ -94,7 +94,10 @@
 .asst-log{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:22px;padding:4px 0 10px}
 /* 起点只展示确实能问的问题；窄屏与大字号下允许每行自然增高。 */
 .asst-empty{display:grid;gap:16px;align-content:center;align-self:stretch;margin:auto 0;padding:18px 4px 30px}
-.asst-welcome-mark{display:grid;place-items:center;width:44px;height:44px;border-radius:15px;background:#e1f1e9;color:#16755c;font-size:21px}
+.asst-identity{display:inline-flex;align-items:center;align-self:flex-start;gap:8px;color:#315f50;font-size:14px;font-weight:600;line-height:1.3}
+.asst-identity img{display:block;width:28px;height:28px;flex:none;border-radius:50%}
+.asst-empty .asst-identity{gap:12px;font-size:17px}
+.asst-empty .asst-identity img{width:48px;height:48px}
 .asst-empty p{margin:0 0 6px;font-size:22px;line-height:1.4;font-weight:650;color:#263c33}
 .asst-starters{display:grid;border-block:1px solid #dfe8e3}
 .asst-starters button{display:grid;grid-template-columns:22px 1fr 12px;align-items:center;gap:12px;min-height:52px;padding:8px 4px;border:0;border-radius:0;background:transparent;color:#34483e;font:inherit;font-size:14px;text-align:start}

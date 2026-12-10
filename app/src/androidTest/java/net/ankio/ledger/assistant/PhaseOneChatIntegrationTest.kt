@@ -128,6 +128,7 @@ class PhaseOneChatIntegrationTest {
             seed(lastMonth.plusDays(2), 12000, "合成上月茶馆乙", "餐饮")
             assertTrue(ask(greeting).getString("explanation").contains("搬家"))
             assertFalse(requests.single().has("tools"))
+            assertTrue(requests.single().getJSONArray("messages").getJSONObject(0).getString("content").contains("小谱"))
             val first = ask(ranking)
             val firstCard = first.getJSONArray("cards").getJSONObject(0)
             assertEquals("餐饮", firstCard.getJSONArray("rows").getJSONObject(0).getString("name"))
@@ -145,13 +146,24 @@ class PhaseOneChatIntegrationTest {
             assertEquals("needs_clarification", last.optString("status"))
             assertTrue(last.optString("explanation").contains("时期"))
             assertEquals("不客气。", ask("谢谢").getString("explanation"))
+            assertEquals("我是小谱，花有谱的记账搭子。", ask("你叫什么名字？").getString("explanation"))
             assertEquals(remoteCount, requests.size)
+            // 用固定间隔的真实结果组成两组回复，覆盖分组边界，避免截图依赖运行时间。
+            val history = assistant.sessions.load(session)!!.getJSONArray("turns")
+            val noon = today.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            for (i in 0 until history.length()) {
+                val offset = if (i < 2) i * 1000L else (5 * 60 + i) * 1000L
+                assistant.sessions.finishTurn(session, i, history.getJSONObject(i).put("createdAt", noon + offset))
+            }
             ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
                 val web = net.ankio.ledger.WebUiProbe(scenario)
                 web.ready()
                 web.run("go('assistant')")
                 web.await("document.querySelectorAll('.asst-turn').length >= 4")
                 val drill = "document.querySelectorAll('.asst-turn')[2]"
+                web.await("$drill.querySelector('.asst-answer .asst-identity img')?.naturalWidth > 0")
+                assertEquals("小谱", web.text("$drill.querySelector('.asst-identity').textContent"))
+                assertEquals("连续追问只在每组开头署名", "0,2", web.text("[...document.querySelectorAll('.asst-turn')].flatMap((t,i)=>t.querySelector('.asst-identity')?[i]:[]).join(',')"))
                 val rows = "$drill.querySelectorAll('.asst-records .asst-row-open')"
                 assertEquals("2", web.value("$rows.length"))
                 assertEquals("¥90.00", web.text("$rows[0].querySelector('.asst-record-amount').textContent"))

@@ -63,7 +63,8 @@ class AssistantSourceUiTest {
                     requireNotNull(assistant.sessions.load(session)).getJSONArray("turns").getJSONObject(index)
 
                 // 首页复盘例句渲染出来后点选：不是用户手输原文。
-                web.await("document.querySelector('.asst-empty [data-q]')")
+                web.await("document.querySelector('.asst-empty .asst-identity img')?.naturalWidth > 0")
+                assertEquals("小谱", web.text("document.querySelector('.asst-empty .asst-identity').textContent"))
                 val suggestion = web.text("document.querySelector('.asst-empty [data-q]').textContent")
                 web.run("document.querySelector('.asst-empty [data-q]').click()")
                 web.await("document.querySelectorAll('.asst-turn').length===1 && !document.getElementById('asst-send').disabled", 20_000)

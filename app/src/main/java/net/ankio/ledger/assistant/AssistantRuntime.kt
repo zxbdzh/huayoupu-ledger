@@ -58,7 +58,8 @@ class AssistantRuntime(
             return AssistantResult("ok", "我目前可以查询和解释本机账单，暂不处理词句释义、翻译或改写。这次没有查询账单。要查账时，请直接告诉我时间和范围。")
         }
         if (CAPABILITY_QUESTION.matches(intent.trimEnd('？', '?', '。', '！', '!'))) {
-            return AssistantResult("ok", CAPABILITY_ANSWER)
+            val introduction = if ("是谁" in intent || "叫什么" in intent) "我是${AssistantPrompt.NAME}，花有谱的记账搭子。" else CAPABILITY_ANSWER
+            return AssistantResult("ok", introduction)
         }
         // 只忽略句尾礼貌语，避免带额外操作的请求也被当成状态核对。
         val statusIntent = STATUS_POLITE_SUFFIX.replace(intent, "").trimEnd()
@@ -478,7 +479,7 @@ class AssistantRuntime(
         AssistantRedaction().use { redaction ->
             val loop = AssistantLoop(transport, baseUrl, key, model, emptyList(), emptyList(), redaction, 1, "none", rawQuestion = text)
             val reply = withTimeout(TIMEOUT_MS) { loop.run(
-                "你是花有谱的记账搭子。用日常中文回应对方刚提到的事情。比如用户说搬家开销有点乱，可以接「搬家时零碎开销容易混在一起，想先理哪一块？」这只是口吻示例。" +
+                "你叫${AssistantPrompt.NAME}，是花有谱的记账搭子。用日常中文回应对方刚提到的事情。比如用户说搬家开销有点乱，可以接「搬家时零碎开销容易混在一起，想先理哪一块？」这只是口吻示例。" +
                     "对方在倾诉时可以只接一句，不必总用问题收尾。别替对方判断心情、评价消费或硬转到查账。" +
                     "这轮没有读账，只根据对方主动说出的情况接话，不声称看过账单、查到金额或完成操作。", "",
             ) }

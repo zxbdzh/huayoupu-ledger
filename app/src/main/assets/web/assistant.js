@@ -1,6 +1,7 @@
 /* 账本助手页面：结果卡与逐笔明细只在本地渲染，原生层只把受控状态发给模型。 */
 const AssistantScreen = (() => {
   const bridge = window.LedgerNative;
+  const assistantIdentity = '<span class="asst-identity"><img src="xiaopu-avatar.png" width="28" height="28" alt=""/><span>小谱</span></span>';
   let snapshot = null;
   let session = null;
   let currentId = null;
@@ -184,7 +185,7 @@ const AssistantScreen = (() => {
       ];
       if (snapshot?.memory?.active && snapshot.memory.merchants.length) starters[2] = ['fa-book-open', '你记住了哪些商户？'];
       box.innerHTML = `<div class="asst-empty">
-        <span class="asst-welcome-mark" aria-hidden="true"><i class="fa-solid fa-book-open"></i></span>
+        ${assistantIdentity}
         <p>${name ? `${escapeHtml(name)}，` : ''}想从哪笔开销聊起？</p>
         <div class="asst-starters">${starters.map(([icon, q]) => `<button type="button" data-q="${q}"><i aria-hidden="true" class="fa-solid ${icon}"></i><span>${q}</span><i aria-hidden="true" class="fa-solid fa-chevron-right"></i></button>`).join('')}</div>
       </div>`;
@@ -308,8 +309,10 @@ const AssistantScreen = (() => {
     const records = indexed.filter(isInline);
     const stats = indexed.filter((item) => item.card.kind !== 'report' && !isInline(item));
     const evidenceLabel = stats.length === 1 ? ({summary:'看收支明细', breakdown:'看完整排行', trend:'看分期走势', list:'看账单明细', compare:'看对比详情'}[stats[0].card.kind] || '查看依据') : '查看查询依据';
-    const showTime = turn.createdAt && (!previous?.createdAt || day(turn.createdAt) !== day(previous.createdAt) ||
-      turn.createdAt - previous.createdAt >= 5 * 60 * 1000);
+    // 名签与聊天已有的时间分组一致；缺时间的旧会话也要能认出第一位发言者。
+    const startsGroup = !previous || (turn.createdAt && (!previous.createdAt ||
+      day(turn.createdAt) !== day(previous.createdAt) || turn.createdAt - previous.createdAt >= 5 * 60 * 1000));
+    const showTime = turn.createdAt && startsGroup;
     // 每条说明带错误标记，失败文案单独着色，其余保持中性灰。
     const notes = [];
     // 已有流式文本时不再显示「正在查询」；卡片先到时换成整理说明的提示。
@@ -338,6 +341,7 @@ const AssistantScreen = (() => {
       ${showTime ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
       <div class="asst-question">${escapeHtml(turn.question || '')}</div>
       <div class="asst-answer">
+        ${startsGroup ? assistantIdentity : ''}
         ${notes.map((note) => `<p class="asst-note${note.error ? ' is-error' : ''}">${escapeHtml(note.text)}</p>`).join('')}
         ${turn.explanation ? `<div class="asst-note asst-md${state === 'running' ? ' is-streaming' : ''}">${renderMarkdown(turn.explanation)}</div>` : ''}
         ${state === 'failed' && turn.errorDetail ? `<p class="asst-diag">诊断码：${escapeHtml(turn.errorDetail)}</p>` : ''}

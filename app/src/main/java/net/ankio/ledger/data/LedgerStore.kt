@@ -91,10 +91,11 @@ class LedgerStore(context: Context, private val name: String = "ledger.db", priv
         CategoryNames.create(db)
         CategoryIcons.create(db)
         MerchantProfiles.create(db)
+        RecurringStore.create(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..19 && newVersion==20) { "Unsupported database migration $oldVersion → $newVersion" }
+        check(oldVersion in 1..20 && newVersion==21) { "Unsupported database migration $oldVersion → $newVersion" }
         if(oldVersion<13)upgradeLegacy(db,oldVersion,13)
         if(oldVersion<14) {
             AccountPostings.create(db)
@@ -107,6 +108,8 @@ class LedgerStore(context: Context, private val name: String = "ledger.db", priv
         CategoryIcons.create(db)
         // v20：商户分类记忆升级为商户档案，旧表数据迁移后删除。
         if(oldVersion<20) MerchantProfiles.migrateFromCategories(db)
+        // v21：周期账规则表与账单上的来源列。
+        if(oldVersion<21) RecurringStore.create(db)
     }
 
     /**
@@ -1245,7 +1248,7 @@ class LedgerStore(context: Context, private val name: String = "ledger.db", priv
         return ids
     }
 
-    companion object { const val DATABASE_VERSION = 20
+    companion object { const val DATABASE_VERSION = 21
         const val UNDO_WINDOW_MS=6_000L
         private const val PREFS_CATEGORY_MIGRATION = "ledger_category_migration"
         private const val KEY_CATEGORY_MIGRATION_CHANGED = "changed"
@@ -1573,6 +1576,9 @@ class LedgerStore(context: Context, private val name: String = "ledger.db", priv
         "records", null, "NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=records.id)"+(where?.let { " AND ($it)" }?:""), args, null, null, "occurred_at DESC, id DESC").use { cursor ->
         buildList { while (cursor.moveToNext()) add(read(cursor)) }
     }
+
+    /** 周期账补记要复用同一套列映射，避免两处写入慢慢分叉。 */
+    internal fun recordValues(r: LedgerRecord) = values(r)
 
     private fun values(r: LedgerRecord) = ContentValues().apply {
         put("uid", r.uid); put("source", r.capture.source.name); put("origin", r.capture.origin)

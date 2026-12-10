@@ -22,6 +22,10 @@ import net.ankio.ledger.data.CustomCategory
 import net.ankio.ledger.data.CategoryCatalog
 import net.ankio.ledger.data.CategoryIcons
 import net.ankio.ledger.data.LedgerReadView
+import net.ankio.ledger.data.RecurringRuleRecord
+import net.ankio.ledger.core.RecurrenceFrequency
+import net.ankio.ledger.core.RecurringSchedule
+import java.time.LocalDate
 import net.ankio.ledger.data.paymentProvider
 import net.ankio.ledger.ledger
 import org.json.JSONArray
@@ -58,9 +62,100 @@ class LedgerWebBridge(private val activity: MainActivity) {
         failure(error.message ?: "月限额保存失败，请重试").toString()
     }
 
+    /**
+     * 周期记账。
+     *
+     * 补记在应用启动和保存规则时各触发一次，界面只负责展示结果。
+     */
+    @JavascriptInterface
+    fun recurringRules(): String = try {
+        val today = LocalDate.now()
+        val accounts = app.store.accounts().associate { it.uid to it.name }
+        JSONObject().put("ok", true).put("today", today.toString()).put("rules", JSONArray().apply {
+            app.recurring.rules().forEach { put(it.recurringJson(today, accounts[it.accountUid])) }
+        }).toString()
+    } catch (_: Exception) {
+        failure("周期规则读取失败，请重试").toString()
+    }
+
+    @JavascriptInterface
+    fun saveRecurring(json: String): String = try {
+        val input = JSONObject(json)
+        val saved = app.recurring.save(
+            RecurringRuleRecord(
+                id = input.optLong("id", 0),
+                merchant = input.getString("merchant").trim(),
+                category = input.getString("category").trim(),
+                direction = Direction.valueOf(input.getString("direction")),
+                amountCents = Money.parseCents(input.getString("amount"))
+                    ?: throw IllegalArgumentException("请输入大于零、最多两位小数的金额"),
+                note = input.optString("note", "").trim(),
+                accountUid = input.optString("accountUid").takeIf { it.isNotBlank() },
+                frequency = RecurrenceFrequency.valueOf(input.getString("frequency")),
+                intervalCount = input.optInt("intervalCount", 1),
+                dayOfMonth = if (input.isNull("dayOfMonth")) null else input.getInt("dayOfMonth"),
+                dayOfWeek = if (input.isNull("dayOfWeek")) null else input.getInt("dayOfWeek"),
+                startsOn = LocalDate.parse(input.getString("startsOn")),
+                endsOn = input.optString("endsOn").takeIf { it.isNotBlank() }?.let(LocalDate::parse),
+            ),
+        )
+        // 保存后立刻补一次：用户从表单退出来就能在账本里看到这一笔。
+        val written = app.recurring.catchUp()
+        app.changed()
+        JSONObject().put("ok", true).put("id", saved.id).put("written", written).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "周期规则保存失败，请重试").toString()
+    }
+
+    @JavascriptInterface
+    fun deleteRecurring(id: Long): String = try {
+        app.recurring.delete(id)
+        app.changed()
+        JSONObject().put("ok", true).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "周期规则删除失败，请重试").toString()
+    }
+
+    @JavascriptInterface
+    fun toggleRecurring(id: Long, active: Boolean): String = try {
+        app.recurring.setActive(id, active)
+        app.changed()
+        JSONObject().put("ok", true).toString()
+    } catch (error: Exception) {
+        failure(error.message ?: "周期规则更新失败，请重试").toString()
+    }
+
+    /**
+     * 下次发生日只往前看两年。
+     *
+     * 足够覆盖常规的日/周/月/年规则；间隔超过两年的规则这里给 null，界面显示「—」，
+     * 不值得为此枚举几千个日期。
+     */
+    private fun RecurringRuleRecord.recurringJson(today: LocalDate, accountName: String?): JSONObject {
+        val next = RecurringSchedule.occurrences(schedule(), today.plusYears(2))
+            .firstOrNull { !it.isBefore(today) }
+        return JSONObject()
+            .put("id", id)
+            .put("merchant", merchant)
+            .put("category", category)
+            .put("direction", direction.name)
+            .put("amountCents", amountCents)
+            .put("note", note)
+            .put("accountUid", accountUid ?: JSONObject.NULL)
+            .put("accountName", accountName ?: JSONObject.NULL)
+            .put("frequency", frequency.name)
+            .put("intervalCount", intervalCount)
+            .put("dayOfMonth", dayOfMonth ?: JSONObject.NULL)
+            .put("dayOfWeek", dayOfWeek ?: JSONObject.NULL)
+            .put("startsOn", startsOn.toString())
+            .put("endsOn", endsOn?.toString() ?: JSONObject.NULL)
+            .put("lastGeneratedOn", lastGeneratedOn?.toString() ?: JSONObject.NULL)
+            .put("isActive", isActive)
+            .put("nextOn", next?.toString() ?: JSONObject.NULL)
+    }
+
     /** 视觉 AI 设置只暴露给打包页面；apiKey 永不回传，只给掩码状态。 */
-    private fun visionAiSnapshot(): JSONObject {
-        val config = app.visionSettings.config()
+    private fun visionAiSnapshot(): JSONObject {        val config = app.visionSettings.config()
         return JSONObject()
             .put("enabled", config.enabled)
             .put("consent", config.consent)

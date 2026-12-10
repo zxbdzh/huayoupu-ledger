@@ -35,6 +35,8 @@ class LedgerApp : Application() {
             }
             store.readableDatabase
             store.purgeExpiredDeletes().forEach(tasks::deleteForRecord)
+            // 周期账在启动时补到今天：长期不开应用也只会一次补完，额度用尽留给下次。
+            runCatching { recurring.catchUp() }.onSuccess { written -> if (written > 0) changed() }
             store.pendingDeletion()?.let { deletion ->
                 scope.launch {
                     delay((deletion.expiresAt-System.currentTimeMillis()).coerceAtLeast(0)+150)
@@ -68,6 +70,7 @@ class LedgerApp : Application() {
     val tasks by lazy { RecognitionTasks(this) }
     val screenshots by lazy { ScreenshotStore.get(this) }
     val monthlyBudget by lazy { MonthlyBudget(this) }
+    val recurring by lazy { RecurringStore(store) }
     val captureQueue by lazy { net.ankio.ledger.capture.PaymentRecognitionQueue(this) }
     val executionLog by lazy { ExecutionLog(this) }
     val channels by lazy { ChannelSettings(this) }

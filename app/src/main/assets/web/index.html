@@ -14,6 +14,7 @@
   <link href="permission.css" rel="stylesheet"/>
   <link href="settings-v30.css" rel="stylesheet"/>
   <link href="monthly-budget.css" rel="stylesheet"/>
+<link href="recurring.css" rel="stylesheet"/>
   <link href="bill-labels.css" rel="stylesheet"/>
   <link href="bill-report.css" rel="stylesheet"/>
   <link href="statistics.css" rel="stylesheet"/>
@@ -344,6 +345,7 @@
     <section class="card account-preferences" aria-label="账户与偏好">
      <button id="theme-entry" type="button" onclick="Theme.choose()"><i aria-hidden="true" class="fa-solid fa-circle-half-stroke"></i><b>外观</b><span id="theme-entry-state" class="entry-state">跟随系统</span><span class="chevron">›</span></button>
      <button id="bill-report-entry" type="button" onclick="BillReportUI.open()"><i aria-hidden="true" class="fa-solid fa-receipt"></i><b>账单汇总</b><span class="chevron">›</span></button>
+     <button id="recurring-entry" type="button" onclick="go('recurring')"><i aria-hidden="true" class="fa-solid fa-repeat"></i><b>周期记账</b><span id="recurring-entry-state" class="entry-state"></span><span class="chevron">›</span></button>
      <button id="category-management-entry" type="button"><i aria-hidden="true" class="fa-solid fa-tags"></i><b>分类管理</b><span class="chevron">›</span></button>
      <button id="vision-ai-entry" type="button"><i aria-hidden="true" class="fa-solid fa-wand-magic-sparkles"></i><b>AI</b><span id="vision-ai-entry-state" class="entry-state">未开启</span><span class="chevron">›</span></button>
      <button id="merchant-profiles-entry" type="button"><i aria-hidden="true" class="fa-solid fa-book-open"></i><b>商户知识库</b><span id="merchant-profiles-entry-state" class="entry-state"></span><span class="chevron">›</span></button>
@@ -387,6 +389,15 @@
       </span>
      </button>
     </nav>
+   </section>
+   <section aria-label="周期记账" class="screen app screen-recurring" id="recurring">
+    <header class="vision-ai-header">
+     <button id="recurring-back" type="button" aria-label="返回我的" onclick="go('settings')"><i class="fa-solid fa-chevron-left" aria-hidden="true"></i><span>我的</span></button>
+     <h1>周期记账</h1>
+    </header>
+    <p class="recurring-hint">按固定节奏自动补记，适合房租、订阅、还款这类固定支出。错过的日期会在打开应用时补齐。</p>
+    <div class="recurring-list" id="recurring-list"></div>
+    <button type="button" class="recurring-add" id="recurring-add" onclick="RecurringUI.open(0)"><i aria-hidden="true" class="fa-solid fa-plus"></i>新建周期记账</button>
    </section>
    <section aria-label="AI 设置" class="screen app screen-vision-ai" id="vision-ai">
     <header class="vision-ai-header">
@@ -845,6 +856,7 @@
    <script src="amount-expression.js"></script>
    <script src="record-experience.js"></script>
    <script src="statistics.js"></script>
+   <script src="recurring.js"></script>
    <script src="assistant.js"></script>
    <script src="app.js">
   </script>

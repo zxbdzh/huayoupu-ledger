@@ -1241,6 +1241,96 @@ class AssistantRuntimeTest {
         assertTrue(transport.requests.isEmpty())
     }
 
+    /** 「为什么多了」先给可点基准；点选后按完整月份重算，不拿刚才两笔当整月。 */
+    @Test
+    fun reasonQuestionOffersClickableBaselinesThenComparesWholeMonths() = withStore { store ->
+        store.merge(listOf(
+            // 11 月：2 笔共 200 元；10 月：1 笔 100 元。
+            row("2026-11-03", 12000, "合成餐馆甲"), row("2026-11-20", 8000, "合成餐馆乙"),
+            row("2026-10-05", 10000, "合成餐馆丙"),
+        ))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val carry = JSONObject()
+            .put("from", "2026-11-01").put("through", "2026-11-30")
+            .put("direction", "expense").put("category", "餐饮").put("merchant", "").put("keyword", "")
+            .put("account", "").put("amountMin", JSONObject.NULL).put("amountMax", JSONObject.NULL)
+            .put("tags", org.json.JSONArray()).put("reimbursement", "").put("refund", "")
+            .put("exclude", org.json.JSONArray()).put("state", "").put("sort", "amount").put("limit", 2)
+            .put("referenceKind", "list")
+
+        // 第一问：只出可点基准，不查模型也不出卡。
+        val choices = mutableListOf<JSONObject>()
+        val asked = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了，还能怎么省？",
+                previous = carry, onCard = { throw AssertionError("选基准前不能出比较卡") }, onChoice = { choices += it },
+            )
+        }
+        assertEquals("needs_clarification", asked.status)
+        val choice = choices.single()
+        assertEquals("reason", choice.getString("field"))
+        // 11 月是完整自然月，只给「跟上一个月比」；月均报告只适用于本月至今。
+        assertEquals(1, choice.getJSONArray("candidates").length())
+        assertEquals("跟上一个月比", choice.getJSONArray("candidates").getString(0))
+
+        // 第二问：点选后按 11 月整月对比 10 月整月。
+        val cards = mutableListOf<JSONObject>()
+        val compared = runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了，还能怎么省？",
+                previous = carry, selection = JSONObject().put("reason", "跟上一个月比"),
+                onCard = { cards += it },
+            )
+        }
+        assertEquals("ok", compared.status)
+        val card = cards.single()
+        assertEquals("2026-11-01", card.getString("from"))
+        assertEquals("2026-10-01", card.getString("baseFrom"))
+        assertEquals("2026-10-31", card.getString("baseThrough"))
+        assertEquals(20000L, card.getLong("current"))
+        assertEquals(10000L, card.getLong("base"))
+        // 说清差额来自多记了一笔，而不是拿两笔明细当整月。
+        assertTrue(compared.explanation, compared.explanation.contains("100.00 元"))
+        assertTrue(compared.explanation, compared.explanation.contains("笔数从 1 笔变成 2 笔"))
+        assertTrue(compared.explanation, compared.explanation.contains("平均每笔"))
+        assertTrue(compared.explanation, compared.explanation.contains("光凭账单看不出为什么"))
+    }
+
+    /** 不是完整自然月时按等长前段比较，避免把 30 天硬当一个月。 */
+    @Test
+    fun partialRangeComparesEqualLengthPrecedingPeriod() = withStore { store ->
+        store.merge(listOf(row("2026-12-05", 5000, "合成当期"), row("2026-11-28", 2000, "合成基期")))
+        val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-07") }
+        val carry = JSONObject()
+            .put("from", "2026-12-01").put("through", "2026-12-07")
+            .put("direction", "expense").put("category", "").put("merchant", "").put("keyword", "")
+            .put("account", "").put("amountMin", JSONObject.NULL).put("amountMax", JSONObject.NULL)
+            .put("tags", org.json.JSONArray()).put("reimbursement", "").put("refund", "")
+            .put("exclude", org.json.JSONArray()).put("state", "").put("sort", "latest").put("limit", 2)
+            .put("referenceKind", "list")
+        val choices = mutableListOf<JSONObject>()
+        runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了？",
+                previous = carry, onCard = {}, onChoice = { choices += it },
+            )
+        }
+        val candidates = choices.single().getJSONArray("candidates")
+        // 本月至今可以选月均，也可以选上一个同样长的时段。
+        assertEquals(2, candidates.length())
+        assertEquals("跟上个同样长的时段比", candidates.getString(1))
+        val cards = mutableListOf<JSONObject>()
+        runBlocking {
+            AssistantRuntime(query, FakeTransport(emptyList())).run(
+                "https://example.test/v1", "test", "test", "为什么多了？",
+                previous = carry, selection = JSONObject().put("reason", "跟上个同样长的时段比"),
+                onCard = { cards += it },
+            )
+        }
+        assertEquals("2026-11-24", cards.single().getString("baseFrom"))
+        assertEquals("2026-11-30", cards.single().getString("baseThrough"))
+    }
+
     /** 没有周期和基准时在本机澄清，不能让模型替用户挑比较对象。 */
     @Test
     fun vagueComparisonAsksBeforeAnyModelRequest() = withStore { store ->

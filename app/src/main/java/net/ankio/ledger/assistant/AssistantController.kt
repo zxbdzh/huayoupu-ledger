@@ -307,6 +307,8 @@ class AssistantController(private val app: LedgerApp) {
             choice.optString("comparison").takeIf(String::isNotBlank)?.let { put("comparison", it) }
         }
         "comparison" -> JSONObject().put("comparison", value)
+        // 用户点选「为什么多了」的基准：只带回选了哪种，范围仍用上一轮已确认的条件。
+        "reason" -> JSONObject().put("reason", value)
         "reference" -> choice.optJSONArray("candidates")?.let { candidates ->
             val index = (0 until candidates.length()).singleOrNull { candidates.optString(it) == value } ?: return@let null
             choice.optJSONArray("refs")?.optJSONObject(index)?.let { JSONObject().put("reference", it) }

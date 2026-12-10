@@ -331,6 +331,7 @@ const AssistantScreen = (() => {
     const turnIndex = Number(key.slice(key.lastIndexOf(':') + 1));
     const choicePrompt = choice?.field === 'advice' ? '想听听怎么调整开销吗？'
       : choice?.field === 'habit' ? `最近有几天在「${choice.merchant}」消费。要记住这个商户吗？`
+      : choice?.field === 'reason' ? '想按完整期间核对，先选一段来比：'
       : choice?.field === 'reference' ? '你想接着问哪一项？' : '';
     const choices = choice && Array.isArray(choice.candidates) && choice.candidates.length
       ? `${choicePrompt ? `<p class="asst-note">${escapeHtml(choicePrompt)}</p>` : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
@@ -409,8 +410,14 @@ const AssistantScreen = (() => {
     } else if (card.kind === 'list' && card.presentation === 'inlineRecords' && card.rows?.length) {
       const period = scope === '上个月' ? '这个月' : '上个月';
       options = [['看看第一笔', '看看第一笔。'], [`换成${period}`, `换成${period}。`]];
-    } else if (card.kind === 'summary' || card.kind === 'report') {
+    } else if (card.kind === 'summary') {
       options = [ranking, topTwo];
+    } else if (card.kind === 'compare' || card.kind === 'report') {
+      // 差额卡先回答「多花在哪」，比再排一次序更贴近刚才的发现。
+      const more = Number(card.delta) > 0;
+      options = [[`${more ? '多' : '少'}花在哪几类`, `${scope}${word}按分类排行`], ['看主要商户', `${scope}${word}按商户排行`]];
+    } else if (card.kind === 'budget') {
+      options = [['哪类花最多', `${scope}${word}按分类排行`], ['这个月收支多少', `${scope}收支多少`]];
     } else {
       options = [ranking, ['看主要商户', `${scope}${word}按商户排行`]];
     }

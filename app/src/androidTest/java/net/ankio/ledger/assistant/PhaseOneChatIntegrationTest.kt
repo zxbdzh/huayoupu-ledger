@@ -144,10 +144,10 @@ class PhaseOneChatIntegrationTest {
             waitForIdle(assistant)
             val last = assistant.sessions.load(session)!!.getJSONArray("turns").let { it.getJSONObject(it.length() - 1) }
             assertEquals("needs_clarification", last.optString("status"))
-            assertTrue(last.optString("explanation").contains("时期"))
-            assertEquals("不客气。", ask("谢谢").getString("explanation"))
-            assertEquals("我是小谱，花有谱的记账搭子。", ask("你叫什么名字？").getString("explanation"))
-            assertEquals(remoteCount, requests.size)
+            // 明细样本不能解释整月涨跌：给出可点基准，用户不用重新打字。
+            val reason = last.optJSONObject("choice")
+            assertEquals("reason", reason.optString("field"))
+            assertEquals("跟上一个月比", reason.getJSONArray("candidates").getString(0))
             // 用固定间隔的真实结果组成两组回复，覆盖分组边界，避免截图依赖运行时间。
             val history = assistant.sessions.load(session)!!.getJSONArray("turns")
             val noon = today.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
@@ -177,27 +177,41 @@ class PhaseOneChatIntegrationTest {
                 if (InstrumentationRegistry.getArguments().getString("darkChat") != "true") web.run("document.documentElement.dataset.theme=${JSONObject.quote(theme)}")
                 if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") != "true") return@use
                 android.os.SystemClock.sleep(650)
-                web.run("document.querySelectorAll('.asst-turn')[2].scrollIntoView({block:'start',behavior:'instant'})")
-                web.await("Array.from(document.querySelectorAll('.asst-turn')).every(t=>Number(getComputedStyle(t).opacity)>.95)")
-                web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
-                web.await("window.phaseOnePaint")
-                val copied = java.util.concurrent.CountDownLatch(1)
-                var status = -1
-                lateinit var bitmap: android.graphics.Bitmap
-                scenario.onActivity { activity ->
-                    val view = activity.window.decorView
-                    bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
-                    android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
-                        android.os.Handler(android.os.Looper.getMainLooper()))
-                }
-                try {
-                    assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
-                    assertEquals(android.view.PixelCopy.SUCCESS, status)
-                    java.io.File(app.getExternalFilesDir(null), "phase-one-chat.png").outputStream().use {
-                        assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                fun capture(name: String, scroll: String) {
+                    web.run("$scroll.scrollIntoView({block:'start',behavior:'instant'})")
+                    web.await("Array.from(document.querySelectorAll('.asst-turn')).every(t=>Number(getComputedStyle(t).opacity)>.95)")
+                    web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
+                    web.await("window.phaseOnePaint")
+                    val copied = java.util.concurrent.CountDownLatch(1)
+                    var status = -1
+                    lateinit var bitmap: android.graphics.Bitmap
+                    scenario.onActivity { activity ->
+                        val view = activity.window.decorView
+                        bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                        android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
+                            android.os.Handler(android.os.Looper.getMainLooper()))
                     }
-                } finally { bitmap.recycle() }
+                    try {
+                        assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        assertEquals(android.view.PixelCopy.SUCCESS, status)
+                        java.io.File(app.getExternalFilesDir(null), name).outputStream().use {
+                            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                        }
+                    } finally { bitmap.recycle() }
+                }
+                capture("phase-one-chat.png", "document.querySelectorAll('.asst-turn')[2]")
+                // 「为什么多了」这一轮：可点基准，用户不用重新打字。
+                val reasonTurn = "[...document.querySelectorAll('.asst-turn')].find(t=>t.querySelector('[data-choice-field=reason]'))"
+                web.await(reasonTurn)
+                assertEquals("想按完整期间核对，先选一段来比：",
+                    web.text("$reasonTurn.querySelector('.asst-choices').previousElementSibling.textContent"))
+                assertEquals("跟上一个月比", web.text("$reasonTurn.querySelector('[data-choice-field=reason]').textContent"))
+                capture("phase-one-reason.png", reasonTurn)
             }
+            // 截图后再问收尾问题，保证截图里那一轮仍是最后一轮、按钮可用。
+            assertEquals("不客气。", ask("谢谢").getString("explanation"))
+            assertEquals("我是小谱，花有谱的记账搭子。", ask("你叫什么名字？").getString("explanation"))
+            assertEquals(remoteCount, requests.size)
             val later = requests.drop(1).joinToString()
             assertFalse(later.contains(greeting))
             assertFalse(later.contains("合成茶馆"))

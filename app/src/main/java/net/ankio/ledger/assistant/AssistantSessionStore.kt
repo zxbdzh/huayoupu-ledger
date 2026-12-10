@@ -81,12 +81,20 @@ class AssistantSessionStore(context: Context) {
     }
 
     /** 流式文本先写进当前运行中的轮次，页面轮询时就能逐字出现。 */
-    @Synchronized fun streamTurn(id: String, index: Int, explanation: String) {
-        val session = read(id) ?: return
+    @Synchronized fun streamTurn(id: String, index: Int, explanation: String) {        val session = read(id) ?: return
         val turn = session.getJSONArray("turns").optJSONObject(index) ?: return
         // 已结束或已中断的轮次不再接受晚到的增量。
         if (turn.optString("state") != "running") return
         turn.put("explanation", explanation)
+        session.put("updatedAt", System.currentTimeMillis())
+        write(session)
+    }
+
+    /** 会话摘要：已摘要的旧轮次不再逐条回放，只保留这段要点。 */
+    @Synchronized fun setSummary(id: String, summary: String, through: Int) {
+        val session = read(id) ?: return
+        session.put("summary", summary)
+        session.put("summaryThrough", through)
         session.put("updatedAt", System.currentTimeMillis())
         write(session)
     }

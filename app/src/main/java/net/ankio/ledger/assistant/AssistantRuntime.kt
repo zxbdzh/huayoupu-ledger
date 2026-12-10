@@ -40,6 +40,8 @@ class AssistantRuntime(
         model: String,
         question: String,
         history: List<Pair<String, String>> = emptyList(),
+        /** 已摘要的更早轮次要点；没有摘要时为空。 */
+        historySummary: String? = null,
         previous: JSONObject? = null,
         /** 用户在澄清卡上点选的候选条件。 */
         selection: JSONObject? = null,
@@ -347,7 +349,7 @@ class AssistantRuntime(
                     } else null
                 },
             )
-            val prompt = replay(history, question, needsContext, redaction) +
+            val prompt = replay(history, question, needsContext, redaction, historySummary) +
                 if (comparison != null) "\n本轮已选比较口径：$comparison；使用 ledger_compare，保留原问题已指定的筛选。"
                 else if (monthlyRange != null) "\n本轮要求逐月查询，请使用 ledger_trend 并保留原问题中的筛选条件。"
                 else ""
@@ -808,12 +810,14 @@ class AssistantRuntime(
         question: String,
         followUp: Boolean,
         redaction: AssistantRedaction,
+        summary: String? = null,
     ): String {
-        if (history.isEmpty() || !followUp) return redaction.mask(question)
-        // 只带最近一轮查询：更早的主题和当前追问无关，不能顺手发给模型。
-        val recent = history.takeLast(MAX_HISTORY_TURNS)
+        // 历史已按预算裁剪；更早的轮次只以要点形式出现。
+        if ((history.isEmpty() && summary == null) || !followUp) return redaction.mask(question)
+        val recent = history
         return buildString {
-            appendLine("最近对话（仅供理解追问，不包含任何金额数据）：")
+            if (summary != null) appendLine("更早对话要点：${redaction.mask(summary)}")
+            if (recent.isNotEmpty()) appendLine("最近对话（仅供理解追问，不包含任何金额数据）：")
             for ((q, status) in recent) appendLine("- 用户：${redaction.mask(redaction.maskHistory(q))}（结果：$status）")
             appendLine()
             append("本轮问题：${redaction.mask(question)}")

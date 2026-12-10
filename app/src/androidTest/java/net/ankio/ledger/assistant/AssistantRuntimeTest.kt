@@ -1424,7 +1424,8 @@ class AssistantRuntimeTest {
         val user = (0 until messages.length()).map(messages::getJSONObject)
             .single { it.getString("role") == "user" }.getString("content")
         assertTrue(user.contains("本月交通支出合计"))
-        assertFalse(user.contains("今年工资收入合计"))
+        // 历史在预算内完整回放；只有超出预算的更早轮次才会被压成要点。
+        assertTrue(user.contains("今年工资收入合计"))
         assertTrue(user.contains("那上个月呢"))
     }
 

@@ -157,3 +157,11 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+
+// WebAssetGuardsTest 直接读 assets 做静态检查。不把目录声明成输入，
+// Gradle 会认为「只改了资源」的测试是 UP-TO-DATE 直接跳过，守卫就成了假绿。
+tasks.withType<Test>().configureEach {
+    inputs.dir("src/main/assets/web")
+        .withPropertyName("webAssets")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}

@@ -48,7 +48,8 @@
 .reference-record .record-select-surface>.fa-solid,.reference-record .record-select-surface>.record-wechat{flex:0 0 19px;width:19px;text-align:center;font-size:18px;color:#0dca71}
 .reference-record .record-select-surface>.account-app-symbol{width:19px;height:19px;flex:0 0 19px}
 .reference-record .reference-field #time-label{width:auto;flex:1 1 auto;justify-content:flex-end;font-size:15px;padding:0;text-align:right;white-space:nowrap}
-.reference-record .reimbursement-segment{display:none}
+/* 详情页用开关代替报销分段控件；深色主题的 display:flex 优先级更高，必须压住。 */
+.reference-record .reimbursement-segment{display:none!important}
 .reference-record .reference-switch{display:block;position:relative;flex:0 0 44px;width:44px;min-width:44px;min-height:44px;height:44px;border:0;padding:0;background:transparent!important}
 .reference-switch:before{content:'';position:absolute;left:2px;right:0;top:9px;height:26px;border-radius:20px;background:#c7d0d4}
 .reference-switch:after{content:'';position:absolute;left:4px;top:11px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .15s}

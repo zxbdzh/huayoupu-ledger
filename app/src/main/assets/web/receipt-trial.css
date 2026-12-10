@@ -1,0 +1,44 @@
+/*
+ * 账单详情的小票试点：只换视觉语言，布局、字段与交互一概不动。
+ *
+ * 撕齿用 conic-gradient 画，不用 SVG 背景 —— 这个 WebView 里 SVG data URI 渲染不出来，
+ * 换成背景简写也一样，只有渐变方案稳定。
+ */
+#record-panel .reference-record .confirm-card{
+  position:relative!important;
+  background:#fbf8f1!important;
+  border-radius:0!important;
+  box-shadow:0 12px 22px #8ba3b010!important;
+  margin-bottom:26px!important;
+}
+#record-panel .reference-record .confirm-card:before,
+#record-panel .reference-record .confirm-card:after{
+  content:'';position:absolute;left:0;right:0;height:6px;
+  background:repeating-conic-gradient(from 135deg at 50% 0,#fbf8f1 0deg 90deg,#0000 90deg 180deg) 0 0/12px 6px repeat-x;
+}
+#record-panel .reference-record .confirm-card:before{top:-6px}
+/* 同一条渐变上下翻转，撕口都朝外 */
+#record-panel .reference-record .confirm-card:after{bottom:-6px;transform:scaleY(-1)}
+/* 等宽数字：金额逐位对齐，改金额时不会整行跳动 */
+#record-panel .reference-record .amount-field,
+#record-panel .reference-record .record-amount-value{
+  font-family:ui-monospace,monospace!important;
+  font-variant-numeric:tabular-nums;
+}
+/* 字段之间的虚线替代整块圆角白卡，读起来更像一张连续的小票 */
+#record-panel .reference-record-fields>*+*{border-top:1px dashed #e2dccd!important}
+.receipt-barcode{
+  display:block;width:132px;height:30px;margin:2px auto 14px;
+  background:repeating-linear-gradient(90deg,#1d2a33 0 1px,#0000 1px 3px,#1d2a33 3px 5px,#0000 5px 9px);
+  opacity:.42;
+}
+html[data-theme="dark"] #record-panel .reference-record .confirm-card{background:#2e2b27!important}
+html[data-theme="dark"] #record-panel .reference-record .confirm-card:before,
+html[data-theme="dark"] #record-panel .reference-record .confirm-card:after{
+  background:repeating-conic-gradient(from 135deg at 50% 0,#2e2b27 0deg 90deg,#0000 90deg 180deg) 0 0/12px 6px repeat-x;
+}
+html[data-theme="dark"] #record-panel .reference-record-fields>*+*{border-top-color:#3a3733!important}
+html[data-theme="dark"] .receipt-barcode{
+  background:repeating-linear-gradient(90deg,#d8d2c6 0 1px,#0000 1px 3px,#d8d2c6 3px 5px,#0000 5px 9px);
+  opacity:.45;
+}

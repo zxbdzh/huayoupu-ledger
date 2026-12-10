@@ -529,6 +529,73 @@ class AssistantSessionTest {
         }
     }
 
+    /** 长会话超过回放预算后，更早的轮次要被压成要点，且摘要不含金额。 */
+    @Test fun realModelCompactsLongSession() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val priorVision = vision.config()
+        val priorAssistant = assistant.settings.config()
+        assumeTrue(priorVision.hasApiKey)
+        val ids = mutableListOf<Long>()
+        val session = assistant.sessions.create("长会话压缩验收").getString("id")
+        assistant.showSession(session)
+        val tag = "压缩验收${System.nanoTime().toString().takeLast(8)}"
+        val at = LocalDate.now().withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun seed(amount: Long, merchant: String) {
+            ids += app.store.saveEdited(LedgerRecord(
+                capture = Capture(Source.MANUAL, "compact-test", "", at),
+                bill = ParsedBill(amount, Direction.EXPENSE, merchant, "餐饮", at, null, true, "", true),
+                state = RecordState.POSTED, tags = listOf(tag),
+            )).id
+        }
+        fun waitTurn(end: Long): JSONObject {
+            while (System.currentTimeMillis() < end) {
+                val turns = assistant.sessions.load(session)!!.getJSONArray("turns")
+                if (turns.length() > 0) {
+                    val last = turns.getJSONObject(turns.length() - 1)
+                    if (last.optString("state") != "running") return last
+                }
+                Thread.sleep(200)
+            }
+            throw AssertionError("真实模型未在时限内完成")
+        }
+        try {
+            seed(3000, "合成外卖甲")
+            // 直接写入足够多的历史问句，让回放预算被突破；不逐轮调用模型，避免几十次计费。
+            // 每轮约 200 字，50 轮约 1 万字，超过 8000 字回放预算。
+            repeat(50) { i ->
+                val question = "第 ${i + 1} 次测试用的很长的查账问题，".repeat(10)
+                val index = assistant.sessions.startTurn(session, question)
+                assistant.sessions.finishTurn(session, index, JSONObject()
+                    .put("question", question)
+                    .put("state", "completed").put("status", "ok").put("explanation", "ok")
+                    .put("cards", org.json.JSONArray()).put("createdAt", System.currentTimeMillis()))
+            }
+            assertNull(assistant.ask(session, "这个月餐饮花了多少"))
+            waitTurn(System.currentTimeMillis() + 120_000)
+            // 摘要由后台任务生成，等它落盘。
+            var summary = ""
+            val deadline = System.currentTimeMillis() + 60_000
+            while (System.currentTimeMillis() < deadline) {
+                summary = assistant.sessions.load(session)!!.optString("summary")
+                if (summary.isNotBlank()) break
+                Thread.sleep(500)
+            }
+            assertTrue("长会话应生成摘要", summary.isNotBlank())
+            // 摘要只允许出现问句要点，不能包含金额。
+            assertFalse("摘要不应包含金额：$summary", summary.contains("30.00"))
+        } finally {
+            assistant.cancel()
+            assistant.sessions.delete(session)
+            ids.forEach { app.store.delete(it) }
+            vision.save(priorVision.enabled, priorVision.consent, priorVision.provider, priorVision.baseUrl,
+                priorVision.model, priorVision.retries, null)
+            assistant.settings.save(priorAssistant.enabled, priorAssistant.chatConsent, priorAssistant.model,
+                priorAssistant.consentBaseUrl, priorAssistant.summaryConsent)
+        }
+    }
+
     /** 「7月到这个月」是口语说法，真实模型同样要给逐月明细。 */
     @Test fun realModelMonthToThisMonth() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp

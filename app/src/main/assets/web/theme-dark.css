@@ -973,3 +973,14 @@ html[data-theme="dark"] .asst-commands b{color:#4fd1ad}
 html[data-theme="dark"] .asst-commands em,html[data-theme="dark"] .asst-commands-empty{color:#9aa7b6}
 
 html[data-theme="dark"] .asst-time{color:#7c8698}
+
+/* 消费体检：深色下用低饱和的绿，卡片与刻度条都比正文低一档对比度。 */
+html[data-theme="dark"] .indices-copy{color:#7f8b96}
+html[data-theme="dark"] .index-card{background:#212625}
+html[data-theme="dark"] .index-label{color:#8b979e}
+html[data-theme="dark"] .index-value{color:#e3ece9}
+html[data-theme="dark"] .index-tag{background:#1f3330;color:#6fc0ac}
+html[data-theme="dark"] .index-bar{background:#2a3231}
+html[data-theme="dark"] .index-bar i{background:linear-gradient(90deg,#3f9d89,#2c8471)}
+html[data-theme="dark"] .index-hint{color:#78838c}
+html[data-theme="dark"] .index-card.index-unavailable .index-value{color:#5d686d}

@@ -460,7 +460,7 @@ class LedgerWebBridge(private val activity: MainActivity) {
     fun statisticsRange(from: String, through: String, monthly: Boolean, reimbursement: String): String = try {
         synchronized(app.store) {
             JSONObject().put("ok", true)
-                .put("summary", LedgerReadView(app.store).statistics(from, through, monthly, reimbursement)).toString()
+                .put("summary", LedgerReadView(app.store).statistics(from, through, monthly, reimbursement, app.monthlyBudget.cents())).toString()
         }
     } catch (_: Exception) { failure("统计读取失败，请重试").toString() }
 

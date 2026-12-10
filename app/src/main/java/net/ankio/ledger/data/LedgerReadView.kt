@@ -1,6 +1,9 @@
 package net.ankio.ledger.data
 
+import net.ankio.ledger.core.ConsumerIndices
+import net.ankio.ledger.core.ConsumerIndicesCalculator
 import net.ankio.ledger.core.Direction
+import net.ankio.ledger.core.IndexReading
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -98,7 +101,7 @@ class LedgerReadView(private val store:LedgerStore) {
     private fun statisticalPredicate(amount: String) =
         "r.state='POSTED' AND (r.direction='EXPENSE' OR (r.direction='INCOME' AND $amount>0))"
 
-    fun statistics(from: String, through: String, monthly: Boolean, reimbursement: String): JSONObject {
+    fun statistics(from: String, through: String, monthly: Boolean, reimbursement: String, monthlyBudgetCents: Long? = null): JSONObject {
         val window = statisticsWindow(from, through)
         val amount = ReimbursementStore.statisticalAmountSql()
         val where = "${statisticalPredicate(amount)} AND r.occurred_at>=? AND r.occurred_at<? " +
@@ -162,9 +165,82 @@ class LedgerReadView(private val store:LedgerStore) {
                 }
             }
         }
+        // 消费指数要用的三项输入不在区间聚合里：小额支出、净资产、月均支出。
+        // 同一次调用算完，避免前端为一张卡片再发一轮请求。
+        val indices = ConsumerIndicesCalculator.compute(
+            ConsumerIndicesCalculator.Input(
+                expenseCents = totals.getLong("expense"),
+                smallExpenseCents = smallExpenseCents(where, args),
+                // 一级分类排行已经按统计口径聚合过，这里只挑支出方向。
+                expenseByCategory = parentTotals.entries
+                    .filter { it.key.first == Direction.EXPENSE.name }
+                    .associate { it.key.second to it.value[0] },
+                netWorthCents = netWorthCents(),
+                monthlyBudgetCents = monthlyBudgetCents?.takeIf { it > 0 },
+                fallbackMonthlyExpenseCents = recentMonthlyAverageExpenseCents(),
+            ),
+        )
         return JSONObject().put("totals", totals).put("categories", categories).put("subcategories", subcategories).put("buckets", buckets).put("top", top)
+            .put("indices", indices.json())
 
     }
+
+    /** 单笔不超过拿铁阈值的支出合计，用与统计一致的净额口径。 */
+    private fun smallExpenseCents(where: String, args: Array<String>): Long {
+        // 逐笔在内存里筛，不再往 SQL 里追加一个参数：区间内的占位符顺序一旦错位，
+        // 阈值会被绑成时间上界，结果会把全部支出算成小额。
+        var total = 0L
+        store.readableDatabase.rawQuery(
+            "SELECT ${ReimbursementStore.statisticalAmountSql()} FROM records r " +
+                "WHERE $where AND r.direction='EXPENSE'",
+            args,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val amount = cursor.getLong(0)
+                if (amount in 1..ConsumerIndicesCalculator.LATTE_MAX_CENTS) total += amount
+            }
+        }
+        return total
+    }
+
+    /** 净资产：只算计入资产的账户，信用卡欠款（LIABILITY）会拉低可支撑的月数。 */
+    private fun netWorthCents(): Long =
+        store.readableDatabase.rawQuery(
+            "SELECT COALESCE(SUM(CASE type WHEN 'ASSET' THEN amount ELSE -amount END),0) " +
+                "FROM accounts WHERE included_in_assets=1",
+            emptyArray(),
+        ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+
+    /**
+     * 生存月数的分母：最近 3 个完整自然月的月均支出。
+     * 只对有账目的月份求平均，新账本不会因为除以 3 而显得过于宽裕。
+     */
+    private fun recentMonthlyAverageExpenseCents(): Long? {
+        val amount = ReimbursementStore.statisticalAmountSql()
+        val months = (1..3).map { LocalDate.now().minusMonths(it.toLong()).toString().take(7) }
+        val month = "strftime('%Y-%m',r.occurred_at/1000,'unixepoch','localtime')"
+        val sums = mutableListOf<Long>()
+        store.readableDatabase.rawQuery(
+            "SELECT SUM($amount) FROM records r WHERE ${statisticalPredicate(amount)} " +
+                "AND r.direction='EXPENSE' " +
+                "AND NOT EXISTS(SELECT 1 FROM record_deletions d WHERE d.record_id=r.id) " +
+                "AND $month IN (${months.joinToString(",") { "?" }}) GROUP BY $month",
+            months.toTypedArray(),
+        ).use { cursor -> while (cursor.moveToNext()) sums += cursor.getLong(0) }
+        return if (sums.isEmpty()) null else sums.sum() / sums.size
+    }
+
+    private fun IndexReading.json(): JSONObject = JSONObject()
+        .put("value", value ?: JSONObject.NULL)
+        .put("text", text)
+        .put("label", label ?: JSONObject.NULL)
+        .put("bar", bar ?: JSONObject.NULL)
+
+    private fun ConsumerIndices.json(): JSONObject = JSONObject()
+        .put("engel", engel.json())
+        .put("hedonism", hedonism.json())
+        .put("latte", latte.json())
+        .put("survival", survival.json())
 
     fun summary(month:String,reimbursement:String=""):JSONObject {
         val w=window(month);val result=JSONObject().put("month",month)

@@ -234,7 +234,23 @@ function drawPeriodStats(){
  $('stats-summary-heading').hidden=$('stats-summary').hidden=!summary;
  if(!balance&&summary)drawStatisticsTop(summary,range,direction);
  if(summary)drawStatisticsSummary(summary,range);
+ drawConsumerIndices(summary?.indices);
  StatisticsPeriod.renderTrend(summary,range);
+}
+/** 四张卡结构一致：数值、分档标签、刻度条。不可计算时统一显示「—」。 */
+function drawConsumerIndices(indices){
+ const root=$('stats-indices');
+ if(!root)return;
+ for(const card of root.querySelectorAll('[data-index]')){
+  const reading=indices?.[card.dataset.index];
+  const available=!!reading&&reading.value!==null;
+  const tag=card.querySelector('.index-tag'),bar=card.querySelector('.index-bar i');
+  card.classList.toggle('index-unavailable',!available);
+  card.querySelector('.index-value').textContent=available?reading.text:'—';
+  tag.textContent=available?reading.label||'':'';
+  tag.hidden=!available||!reading.label;
+  bar.style.width=available&&reading.bar!==null?`${Math.round(reading.bar*100)}%`:'0%';
+ }
 }
 function drawStatisticsComparison(summary,range){
  const change=$('stats-change'), dates=$('stats-compare-range');

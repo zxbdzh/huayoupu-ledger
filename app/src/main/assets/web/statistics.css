@@ -112,3 +112,26 @@
 .stats-summary-table .summary-total td:nth-child(3){color:#c2703a}
 .stats-summary-table .summary-total td:nth-child(4){color:#315d50}
 .stats-summary-table .summary-average th,.stats-summary-table .summary-average td{color:#818ba0}
+
+/* 消费体检：四张卡共用同一结构（数值 + 分档标签 + 刻度条），扫一眼就能横向对比。 */
+.stats-indices{padding:16px 17px 14px}
+.indices-copy{margin:0 0 12px;font-size:11px;line-height:1.6;color:#8791a5}
+.indices-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.index-card{display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 12px 11px;border-radius:16px;background:#f6f9fa}
+.index-label{font-size:11px;line-height:1.4;color:#7b8b9d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.index-value{font-size:22px;font-weight:650;line-height:1.15;color:#173b33;font-variant-numeric:tabular-nums;letter-spacing:-.4px}
+.index-tag{align-self:flex-start;font-size:10px;line-height:1.7;padding:0 7px;border-radius:20px;background:#e1f3ee;color:#268c76}
+/* 刻度条只做对比参考，不承载含义：数值本身已经写在上面。 */
+.index-bar{display:block;height:5px;margin-top:5px;border-radius:4px;background:#e4ebee;overflow:hidden}
+.index-bar i{display:block;height:100%;width:0;border-radius:4px;background:linear-gradient(90deg,#49b9a1,#28a387);transition:width .3s}
+.index-hint{font-size:10px;line-height:1.5;color:#96a1b1}
+/* 不可计算时整卡降权，避免把「—」读成一个真实的低值。 */
+.index-card.index-unavailable .index-value{color:#a8b2c0}
+.index-card.index-unavailable .index-bar{opacity:.5}
+@media(max-width:380px){
+ .stats-indices{padding:14px 13px 12px}
+ .indices-grid{gap:8px}
+ .index-card{padding:10px 10px 9px}
+ .index-value{font-size:20px}
+}
+.large-text .index-label,.large-text .index-hint{white-space:normal}

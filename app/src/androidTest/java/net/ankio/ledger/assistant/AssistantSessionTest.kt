@@ -563,9 +563,10 @@ class AssistantSessionTest {
         try {
             seed(3000, "合成外卖甲")
             // 直接写入足够多的历史问句，让回放预算被突破；不逐轮调用模型，避免几十次计费。
-            // 每轮约 200 字，50 轮约 1 万字，超过 8000 字回放预算。
+            // 每轮带时间和分类的真实问句，50 轮约 1 万字，超过 8000 字回放预算。
             repeat(50) { i ->
-                val question = "第 ${i + 1} 次测试用的很长的查账问题，".repeat(10)
+                val month = (i % 12) + 1
+                val question = "${month} 月餐饮和外卖花了多少，跟预算比呢？".repeat(12)
                 val index = assistant.sessions.startTurn(session, question)
                 assistant.sessions.finishTurn(session, index, JSONObject()
                     .put("question", question)
@@ -583,8 +584,10 @@ class AssistantSessionTest {
                 Thread.sleep(500)
             }
             assertTrue("长会话应生成摘要", summary.isNotBlank())
-            // 摘要只允许出现问句要点，不能包含金额。
+            android.util.Log.i("CompactCheck", "SUMMARY=$summary")
+            // 摘要只允许出现问句要点，不能包含金额；时间范围与分类要保留。
             assertFalse("摘要不应包含金额：$summary", summary.contains("30.00"))
+            assertTrue("摘要应保留时间或分类：$summary", summary.contains("月") || summary.contains("餐饮"))
         } finally {
             assistant.cancel()
             assistant.sessions.delete(session)

@@ -91,6 +91,7 @@ class AssistantMemoryUiTest {
             web.await("!document.getElementById('asst-question').disabled")
         }
         fun send(web: WebUiProbe, question: String) {
+            web.await("!document.getElementById('asst-send').disabled")
             web.run("document.getElementById('asst-question').value=${JSONObject.quote(question)};document.getElementById('asst-send').click()")
         }
         fun awaitAnswer(web: WebUiProbe, turns: Int) {
@@ -142,7 +143,7 @@ class AssistantMemoryUiTest {
             }
             vision.save(false, false, "custom", url, "vision-test", 0,
                 if (priorVision.hasApiKey) null else "synthetic-test-key")
-            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true)
+            assistant.settings.save(true, true, "assistant-test", url, summaryConsent = true, rawQuestionConsent = true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val web = WebUiProbe(scenario)
                 web.await("window.LedgerUI && document.readyState === 'complete' && document.querySelector('#month h1')", 45_000)
@@ -268,7 +269,7 @@ class AssistantMemoryUiTest {
                 priorVision.model, priorVision.retries, null)
             if (!priorVision.hasApiKey) vision.clearApiKey()
             assistant.settings.save(priorConfig.enabled, priorConfig.chatConsent, priorConfig.model,
-                priorConfig.consentBaseUrl, summaryConsent = priorConfig.summaryConsent)
+                priorConfig.consentBaseUrl, summaryConsent = priorConfig.summaryConsent, rawQuestionConsent = priorConfig.rawQuestionConsent)
             app.changed()
         }
     }

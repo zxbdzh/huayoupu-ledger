@@ -1,0 +1,193 @@
+package net.ankio.ledger.assistant
+
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import net.ankio.ledger.LedgerApp
+import net.ankio.ledger.core.*
+import net.ankio.ledger.data.LedgerRecord
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** 用手机实际会话、账本和发送入口跑同一段对话，模型端完全由本测试替代。 */
+@RunWith(AndroidJUnit4::class)
+class PhaseOneChatIntegrationTest {
+    private fun waitForIdle(assistant: AssistantController) {
+        val end = android.os.SystemClock.elapsedRealtime() + 10_000
+        while (assistant.isRunning && android.os.SystemClock.elapsedRealtime() < end) Thread.sleep(30)
+        assertFalse("助手仍在执行上一问", assistant.isRunning)
+    }
+
+    @Test fun compactedHistoryUsesOnlyApprovedHintsAtTheActualTransport() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val prior = vision.config()
+        val config = assistant.settings.config()
+        val priorTransport = assistant.transport
+        val destination = "https://compact.invalid/v1"
+        val session = assistant.sessions.create("合成摘要验收").getString("id")
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        try {
+            vision.save(false, false, "custom", destination, "test", 0, if (prior.hasApiKey) null else "synthetic-test-key")
+            assistant.settings.save(true, true, "test", destination, true, true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests += JSONObject(body.toString())
+                    return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", JSONObject().put("content", "上周餐饮"))))
+                }
+            }
+            repeat(52) { i ->
+                val q = "上周餐饮，合成暗号 87654.32 元。".repeat(12)
+                val n = assistant.sessions.startTurn(session, q)
+                assistant.sessions.finishTurn(session, n, JSONObject().put("question", q).put("status", "ok")
+                    .put("state", "completed").put("source", if (i == 0) "action" else "typed")
+                    .put("destination", if (i == 1) "https://other.invalid" else destination)
+                    .put("explanation", "旧回答回显明细").put("cards", JSONArray().put(JSONObject().put("note", "合成原始备注"))))
+            }
+            assertNull(assistant.ask(session, "谢谢"))
+            val end = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (assistant.sessions.load(session)?.optString("summaryDestination") != destination &&
+                android.os.SystemClock.elapsedRealtime() < end) Thread.sleep(30)
+            assertEquals(destination, assistant.sessions.load(session)!!.optString("summaryDestination"))
+            val body = requests.single().toString()
+            assertTrue(body.contains("上周"))
+            for (secret in listOf("合成暗号", "87654", "旧回答回显明细", "合成原始备注")) assertFalse(body.contains(secret))
+        } finally {
+            assistant.cancel(); assistant.sessions.delete(session); assistant.transport = priorTransport
+            vision.save(prior.enabled, prior.consent, prior.provider, prior.baseUrl, prior.model, prior.retries, null)
+            if (!prior.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(config.enabled, config.chatConsent, config.model, config.consentBaseUrl, config.summaryConsent, config.rawQuestionConsent)
+        }
+    }
+
+    @Test fun typedRankingDrillAndPeriodSwitchStayBoundToDisplayedRows() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as LedgerApp
+        val assistant = app.assistant
+        val vision = app.visionSettings
+        val oldVision = vision.config()
+        val oldConfig = assistant.settings.config()
+        val oldTransport = assistant.transport
+        val requests = CopyOnWriteArrayList<JSONObject>()
+        val session = assistant.sessions.create("三轮指代验收").getString("id")
+        val records = mutableListOf<Long>()
+        val url = "https://phase-one.invalid/v1"
+        val greeting = "最近搬家，感觉开销有点乱。"
+        val ranking = "帮我看看上周哪类花得最多。"
+        fun response(message: JSONObject) = JSONObject().put("choices", JSONArray().put(JSONObject().put("message", message)))
+        fun seed(day: LocalDate, cents: Long, merchant: String, category: String) {
+            val at = day.atTime(10, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            val record = app.store.saveEdited(LedgerRecord(capture = Capture(Source.MANUAL, "phase-one-test", "", at),
+                bill = ParsedBill(cents, Direction.EXPENSE, merchant, category, at, null, true, "", true),
+                note = "合成备注不出站", state = RecordState.POSTED))
+            records += record.id
+        }
+        fun ask(q: String): JSONObject {
+            assertNull(assistant.ask(session, q))
+            val end = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (android.os.SystemClock.elapsedRealtime() < end) {
+                val turns = assistant.sessions.load(session)!!.getJSONArray("turns")
+                val turn = turns.getJSONObject(turns.length() - 1)
+                if (turn.optString("state") != "running") {
+                    assertEquals(turn.toString(), "ok", turn.optString("status"))
+                    return turn
+                }
+                Thread.sleep(30)
+            }
+            throw AssertionError("合成对话未结束")
+        }
+        try {
+            assistant.showSession(session)
+            vision.save(false, false, "custom", url, "test", 0, if (oldVision.hasApiKey) null else "synthetic-test-key")
+            assistant.settings.save(true, true, "test", url, summaryConsent = true, rawQuestionConsent = true)
+            assistant.transport = object : AssistantTransport {
+                override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+                    requests += JSONObject(body.toString())
+                    if (!body.has("tools")) return response(JSONObject().put("content", "搬家要张罗的事不少。想先看看哪段时间的开销？"))
+                    val messages = body.getJSONArray("messages")
+                    val hasTool = (0 until messages.length()).any { messages.getJSONObject(it).optString("role") == "tool" }
+                    if (hasTool) return response(JSONObject().put("content", "已核对。"))
+                    return response(JSONObject().put("tool_calls", JSONArray().put(JSONObject().put("id", "call_1")
+                        .put("type", "function").put("function", JSONObject().put("name", "ledger_breakdown")
+                            .put("arguments", """{"period":"last_week","direction":"expense","groupBy":"category"}""")))))
+                }
+            }
+            val today = LocalDate.now()
+            val week = today.minusDays(today.dayOfWeek.value.toLong() - 1).minusWeeks(1)
+            val lastMonth = today.withDayOfMonth(1).minusMonths(1)
+            seed(week, 9000, "合成茶馆甲", "餐饮")
+            seed(week.plusDays(1), 8000, "合成茶馆乙", "餐饮")
+            seed(week.plusDays(2), 6000, "合成巴士丙", "交通")
+            seed(lastMonth.plusDays(1), 15000, "合成上月茶馆甲", "餐饮")
+            seed(lastMonth.plusDays(2), 12000, "合成上月茶馆乙", "餐饮")
+            assertTrue(ask(greeting).getString("explanation").contains("搬家"))
+            assertFalse(requests.single().has("tools"))
+            val first = ask(ranking)
+            val firstCard = first.getJSONArray("cards").getJSONObject(0)
+            assertEquals("餐饮", firstCard.getJSONArray("rows").getJSONObject(0).getString("name"))
+            val remoteCount = requests.size
+            val second = ask("那一类最大的两笔呢？").getJSONArray("cards").getJSONObject(0)
+            assertEquals(week.toString(), second.getString("from"))
+            assertEquals(listOf(9000L, 8000L), (0..1).map { second.getJSONArray("rows").getJSONObject(it).getLong("amount") })
+            val third = ask("换成上个月。").getJSONArray("cards").getJSONObject(0)
+            assertEquals(lastMonth.toString(), third.getString("from"))
+            assertEquals(listOf(15000L, 12000L), (0..1).map { third.getJSONArray("rows").getJSONObject(it).getLong("amount") })
+            assertEquals("不为局部明细重发模型请求", remoteCount, requests.size)
+            assertNull(assistant.ask(session, "为什么多了，还能怎么省？"))
+            waitForIdle(assistant)
+            val last = assistant.sessions.load(session)!!.getJSONArray("turns").let { it.getJSONObject(it.length() - 1) }
+            assertEquals("needs_clarification", last.optString("status"))
+            assertTrue(last.optString("explanation").contains("时期"))
+            assertEquals("不客气。", ask("谢谢").getString("explanation"))
+            assertEquals(remoteCount, requests.size)
+            if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") == "true") {
+                ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
+                    val web = net.ankio.ledger.WebUiProbe(scenario)
+                    web.ready()
+                    web.run("go('assistant')")
+                    web.await("document.querySelectorAll('.asst-turn').length >= 4")
+                    android.os.SystemClock.sleep(650)
+                    web.run("document.querySelectorAll('.asst-turn')[2].scrollIntoView({block:'start',behavior:'instant'})")
+                    web.await("Array.from(document.querySelectorAll('.asst-turn')).every(t=>Number(getComputedStyle(t).opacity)>.95)")
+                    web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
+                    web.await("window.phaseOnePaint")
+                    val copied = java.util.concurrent.CountDownLatch(1)
+                    var status = -1
+                    lateinit var bitmap: android.graphics.Bitmap
+                    scenario.onActivity { activity ->
+                        val view = activity.window.decorView
+                        bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                        android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
+                            android.os.Handler(android.os.Looper.getMainLooper()))
+                    }
+                    try {
+                        assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        assertEquals(android.view.PixelCopy.SUCCESS, status)
+                        java.io.File(app.getExternalFilesDir(null), "phase-one-chat.png").outputStream().use {
+                            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                        }
+                    } finally { bitmap.recycle() }
+                }
+            }
+            val later = requests.drop(1).joinToString()
+            assertFalse(later.contains(greeting))
+            assertFalse(later.contains("合成茶馆"))
+            assertFalse(later.contains("合成备注"))
+        } finally {
+            assistant.cancel()
+            assistant.transport = oldTransport
+            assistant.sessions.delete(session)
+            records.forEach(app.store::delete)
+            vision.save(oldVision.enabled, oldVision.consent, oldVision.provider, oldVision.baseUrl, oldVision.model, oldVision.retries, null)
+            if (!oldVision.hasApiKey) vision.clearApiKey()
+            assistant.settings.save(oldConfig.enabled, oldConfig.chatConsent, oldConfig.model, oldConfig.consentBaseUrl,
+                oldConfig.summaryConsent, oldConfig.rawQuestionConsent)
+        }
+    }
+}

@@ -215,8 +215,9 @@ object AssistantOutbound {
                     putEnum(card, "groupBy", "merchant", "category")
                     // 排行最多投影 10 行；满额时标出来，模型才知道可能还有更多。
                     card.optJSONArray("rows")?.let {
-                        put("rowTotal", it.length())
-                        if (it.length() >= 10) put("truncated", true)
+                        val rowTotal = if (localProjection) card.optInt("rowTotal", it.length()) else it.length()
+                        put("rowTotal", rowTotal)
+                        if (rowTotal >= 10 || localProjection && card.optBoolean("truncated")) put("truncated", true)
                     }
                     put("rows", items(card, "rows", 10) { row ->
                         // 只有一笔的分组金额就是那笔账单，整行金额不发送；本机卡片仍完整展示。
@@ -284,7 +285,11 @@ object AssistantOutbound {
                             else -> {
                                 val amounts = safeAmounts(bucket, localProjection, "income" to "incomeCount", "expense" to "expenseCount")
                                 // 笔数始终安全；只问金额的轮次不能借趋势多发送笔数。
-                                val keys = if (requiredMetric == "amount") amounts else amounts + listOf("incomeCount", "expenseCount")
+                                val keys = when (requiredMetric) {
+                                    "count" -> listOf("incomeCount", "expenseCount")
+                                    "both" -> amounts + listOf("incomeCount", "expenseCount")
+                                    else -> amounts
+                                }
                                 numbers(bucket, *keys.toTypedArray())
                             }
                         }

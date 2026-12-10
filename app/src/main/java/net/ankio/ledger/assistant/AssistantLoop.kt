@@ -38,6 +38,7 @@ internal class AssistantLoop(
      * 不并入 prompt、不写进历史或工具结果，也不靠比较文本猜测来源。
      */
     private val rawQuestion: String? = null,
+    private val answerStyle: () -> String = { "" },
 ) {
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
 
@@ -120,6 +121,17 @@ internal class AssistantLoop(
         }
         body.put("stream", stream)
         val protected = redaction.protect(body, rawIndex)
+        // 回答风格只在查询工具确实带回结果后发送，重试时重新读取开关。
+        if ((0 until messages.length()).any { messages.getJSONObject(it).optString("role") == "tool" }) {
+            val style = when (answerStyle()) {
+                "brief" -> "回答偏好：先给结论，正文尽量简短。"
+                "detailed" -> "回答偏好：说明结论、期间和已知依据。"
+                else -> ""
+            }
+            if (style.isNotEmpty()) protected.getJSONArray("messages").getJSONObject(0).apply {
+                put("content", getString("content") + "\n" + style)
+            }
+        }
         AssistantOutbound.validate(protected)
         return protected
     }

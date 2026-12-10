@@ -194,7 +194,7 @@ class AssistantRuntimeTest {
     /** 模型修正查询时可以换工具，旧参数错误不能覆盖后续真实成功结果。 */
     @Test
     fun repairedQueryCanSwitchToolsWithoutKeepingTheOldError() = withStore { store ->
-        store.merge(listOf(row("2026-12-02", 3000, "合成小馆")))
+        store.merge(listOf(row("2026-12-02", 1000, "合成小馆"), row("2026-12-03", 2000, "合成小馆")))
         val transport = FakeTransport(listOf(
             FakeTransport.toolCall("ledger_breakdown", """{"period":"this_month","direction":"expense","category":"餐饮","groupBy":"invalid"}"""),
             FakeTransport.toolCall("ledger_summary", """{"period":"this_month","direction":"expense","category":"餐饮"}""", "call_2"),
@@ -508,7 +508,8 @@ class AssistantRuntimeTest {
             .first { it.optString("role") == "tool" }.let { JSONObject(it.getString("content")) }
         // 投影结果在 summary 里：满 10 行时标记可能被截断。
         val summary = payload.getJSONObject("summary")
-        assertEquals(10, summary.getJSONArray("rows").length())
+        assertEquals(10, summary.getInt("rowTotal"))
+        assertEquals("每个商户只有一笔，其金额不出站", 0, summary.getJSONArray("rows").length())
         assertTrue(summary.toString(), summary.optBoolean("truncated"))
     }
 
@@ -835,7 +836,8 @@ class AssistantRuntimeTest {
     /** 简单金额可只给最终文字，过程文案和不存在的卡片都不能进入用户界面。 */
     @Test
     fun amountQuestionUsesFinalAnswerAndKeepsCarryWithoutCard() = withStore { store ->
-        store.merge(listOf(row("2026-11-02", 1000, "合成外卖", category = "餐饮/外卖"),
+        store.merge(listOf(row("2026-11-02", 600, "合成外卖", category = "餐饮/外卖"),
+            row("2026-11-03", 400, "合成外卖", category = "餐饮/外卖"),
             row("2026-11-02", 2000, "合成咖啡", category = "餐饮/咖啡")))
         assertTrue(store.addCategory(net.ankio.ledger.data.CustomCategory("外卖", Direction.EXPENSE, "餐饮")))
         val args = """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"both","category":"外卖"}"""
@@ -1527,8 +1529,11 @@ class AssistantRuntimeTest {
                 assertEquals(3, series.length())
                 for (i in 0 until series.length()) {
                     val bucket = series.getJSONObject(i)
-                    assertEquals(setOf("from", "through", "balance"), bucket.keys().asSequence().toSet())
-                    assertEquals(nets[i], bucket.getLong("balance"))
+                    if (i == 2) assertEquals(setOf("from", "through"), bucket.keys().asSequence().toSet())
+                    else {
+                        assertEquals(setOf("from", "through", "balance"), bucket.keys().asSequence().toSet())
+                        assertEquals(nets[i], bucket.getLong("balance"))
+                    }
                 }
             }
         }
@@ -1542,7 +1547,7 @@ class AssistantRuntimeTest {
             row("2026-09-06", 3000, "合成支出"),
             row("2026-10-05", 5000, "合成收入", category = "工资", direction = Direction.INCOME),
             row("2026-10-06", 2000, "合成支出"),
-            row("2026-11-05", 1000, "合成支出"),
+            row("2026-11-05", 600, "合成支出"), row("2026-11-06", 400, "合成支出"),
         ))
         // 固定时钟：last_month 必须落在账本有数据的 11 月，否则换年后测试会因无账单失败。
         val query = AssistantQueryService(store, zone) { LocalDate.parse("2026-12-06") }
@@ -2150,18 +2155,18 @@ class AssistantRuntimeTest {
             .put("metric", "both").put("totals", JSONObject()
                 .put("income", 998877L).put("expense", 12345L).put("balance", 986532L)
                 .put("incomeCount", 77).put("expenseCount", 3))
-        val projected = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card).getValue("summary").toString())
+        val projected = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card)).getJSONObject("summary")
         assertEquals(setOf("expense"), projected.getJSONObject("totals").keys().asSequence().toSet())
         val countOnly = JSONObject(card.toString()).put("metric", "count")
-        val countProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", countOnly).getValue("summary").toString())
+        val countProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", countOnly)).getJSONObject("summary")
         // 模型自选 count 不能改变本轮只问金额的口径。
         assertEquals(setOf("expense"), countProjection.getJSONObject("totals").keys().asSequence().toSet())
         val noDirection = JSONObject(card.toString()).apply { remove("direction") }
         val withoutDirection = AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection)
         assertFalse(withoutDirection.containsKey("summary"))
-        val constrainedCount = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "count").getValue("summary").toString())
+        val constrainedCount = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "count")).getJSONObject("summary")
         assertEquals(setOf("expenseCount"), constrainedCount.getJSONObject("totals").keys().asSequence().toSet())
-        val balanceProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection, requiredMetric = "balance").getValue("summary").toString())
+        val balanceProjection = JSONObject(AssistantOutbound.toolPayload("ledger_summary", "ok", noDirection, requiredMetric = "balance")).getJSONObject("summary")
         assertEquals(setOf("balance"), balanceProjection.getJSONObject("totals").keys().asSequence().toSet())
         assertEquals("balance", balanceProjection.getString("metric"))
         assertFalse(AssistantOutbound.toolPayload("ledger_summary", "ok", card, requiredMetric = "balance").containsKey("summary"))
@@ -2172,8 +2177,9 @@ class AssistantRuntimeTest {
     fun breakdownAndTrendLimitFieldsToRequestedMetric() {
         val row = JSONObject().put("name", "合成商户").put("amount", 3000L).put("count", 2)
         val grouped = JSONObject().put("kind", "breakdown").put("groupBy", "merchant").put("rows", org.json.JSONArray().put(row))
+        // 每期至少两笔才放行金额；只有一笔的期次金额留在手机。
         val bucket = JSONObject().put("from", "2026-11-01").put("through", "2026-11-30")
-            .put("income", 9000L).put("expense", 3000L).put("incomeCount", 1).put("expenseCount", 2)
+            .put("income", 9000L).put("expense", 3000L).put("incomeCount", 2).put("expenseCount", 2)
         val trend = JSONObject().put("kind", "trend").put("groupBy", "month").put("series", org.json.JSONArray().put(bucket))
         for (metric in listOf("amount", "count", "both")) {
             val breakdown = JSONObject(AssistantOutbound.toolPayload("ledger_breakdown", "ok", grouped, requiredMetric = metric))
@@ -2242,7 +2248,7 @@ class AssistantRuntimeTest {
     /** 并行工具调用必须逐个回 tool 消息，缺一条真实模型会认为没查到而反复重试。 */
     @Test
     fun parallelToolCallsEachGetResultMessage() = withStore { store ->
-        store.merge(listOf(row("2026-11-02", 6600, "秘密商户")))
+        store.merge(listOf(row("2026-11-02", 2600, "秘密商户"), row("2026-11-03", 4000, "秘密商户")))
         val transport = FakeTransport(listOf(
             FakeTransport.toolCalls(
                 "ledger_summary" to """{"from":"2026-11-01","through":"2026-11-30","direction":"expense","metric":"amount"}""",

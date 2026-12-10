@@ -237,19 +237,29 @@ function drawPeriodStats(){
  drawConsumerIndices(summary?.indices);
  StatisticsPeriod.renderTrend(summary,range);
 }
-/** 四张卡结构一致：数值、分档标签、刻度条。不可计算时统一显示「—」。 */
+/** 刻度分格数：等宽小格比连续细线更像仪表，也更容易看出差距。 */
+const INDEX_TICKS=20;
+/** 四张卡结构一致：数值、分档标签、分格刻度。不可计算时统一显示「—」。 */
 function drawConsumerIndices(indices){
  const root=$('stats-indices');
  if(!root)return;
+ // 印章与点评由原生按同一份指数算出，前端只负责摆位置。
+ const seal=$('stats-indices-seal'),comment=$('stats-indices-comment');
+ seal.textContent=indices?.seal||'';
+ seal.hidden=!indices?.seal;
+ comment.textContent=indices?.comment||'按本期支出结构估算，四项各自独立，仅供参考。';
  for(const card of root.querySelectorAll('[data-index]')){
   const reading=indices?.[card.dataset.index];
   const available=!!reading&&reading.value!==null;
-  const tag=card.querySelector('.index-tag'),bar=card.querySelector('.index-bar i');
+  const tag=card.querySelector('.index-tag'),bar=card.querySelector('.index-bar');
   card.classList.toggle('index-unavailable',!available);
   card.querySelector('.index-value').textContent=available?reading.text:'—';
   tag.textContent=available?reading.label||'':'';
   tag.hidden=!available||!reading.label;
-  bar.style.width=available&&reading.bar!==null?`${Math.round(reading.bar*100)}%`:'0%';
+  // 格子只在首次渲染时建一次，之后切 class，避免每次切月份都重建 DOM。
+  if(bar.childElementCount!==INDEX_TICKS)bar.innerHTML='<i></i>'.repeat(INDEX_TICKS);
+  const lit=available&&reading.bar!==null?Math.round(reading.bar*INDEX_TICKS):0;
+  bar.querySelectorAll('i').forEach((tick,index)=>tick.classList.toggle('lit',index<lit));
  }
 }
 function drawStatisticsComparison(summary,range){

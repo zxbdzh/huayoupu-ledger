@@ -124,4 +124,53 @@ class ConsumerIndicesTest {
         assertEquals("0%", result.engel.text)
         assertEquals("富足", result.engel.label)
     }
+
+    @Test
+    fun `没有支出数据时不盖章`() {
+        val indices = ConsumerIndicesCalculator.compute(input(expense = 0))
+        assertNull(ConsumerIndicesCalculator.verdict(indices))
+    }
+
+    @Test
+    fun `存款撑不满一个月时印章是余粮告急`() {
+        // 净资产 5000，预算 10000 → 0.5 个月，压过其他所有条件。
+        val indices = ConsumerIndicesCalculator.compute(
+            input(categories = mapOf("餐饮" to 6_000), netWorth = 5_000, budget = 10_000),
+        )
+        assertEquals("余粮告急", ConsumerIndicesCalculator.verdict(indices)?.seal)
+    }
+
+    @Test
+    fun `享乐高且存款不足三个月时印章是精致穷`() {
+        // 享乐 50%，净资产 20000 / 预算 10000 = 2 个月。
+        val indices = ConsumerIndicesCalculator.compute(
+            input(categories = mapOf("购物" to 5_000), netWorth = 20_000, budget = 10_000),
+        )
+        assertEquals("精致穷", ConsumerIndicesCalculator.verdict(indices)?.seal)
+    }
+
+    @Test
+    fun `小额占比过半时印章是碎钞机`() {
+        // 小额 60%，享乐与恩格尔都不高，前面几档都不命中。
+        val indices = ConsumerIndicesCalculator.compute(input(small = 6_000))
+        assertEquals("碎钞机", ConsumerIndicesCalculator.verdict(indices)?.seal)
+    }
+
+    @Test
+    fun `该省省该花花优先于享乐派`() {
+        // 享乐 45% 且小额只有 10%：命中更具体的那一档，而不是笼统的享乐派。
+        val indices = ConsumerIndicesCalculator.compute(
+            input(small = 1_000, categories = mapOf("购物" to 4_500)),
+        )
+        assertEquals("该省省该花花", ConsumerIndicesCalculator.verdict(indices)?.seal)
+    }
+
+    @Test
+    fun `各项都在常规区间时印章是消费均衡`() {
+        val indices = ConsumerIndicesCalculator.compute(
+            input(small = 4_000, categories = mapOf("餐饮" to 3_500, "购物" to 2_000)),
+        )
+        assertEquals("消费均衡", ConsumerIndicesCalculator.verdict(indices)?.seal)
+        assertTrue(ConsumerIndicesCalculator.verdict(indices)!!.comment.isNotBlank())
+    }
 }

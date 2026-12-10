@@ -181,26 +181,26 @@ class LedgerReadView(private val store:LedgerStore) {
             ),
         )
         return JSONObject().put("totals", totals).put("categories", categories).put("subcategories", subcategories).put("buckets", buckets).put("top", top)
-            .put("indices", indices.json())
+            .put("indices", indices.json().apply {
+                // 印章与点评跟着指数一起下发，前端不用再判一次优先级链。
+                val verdict = ConsumerIndicesCalculator.verdict(indices)
+                put("seal", verdict?.seal ?: JSONObject.NULL)
+                put("comment", verdict?.comment ?: JSONObject.NULL)
+            })
 
     }
 
     /** 单笔不超过拿铁阈值的支出合计，用与统计一致的净额口径。 */
     private fun smallExpenseCents(where: String, args: Array<String>): Long {
-        // 逐笔在内存里筛，不再往 SQL 里追加一个参数：区间内的占位符顺序一旦错位，
-        // 阈值会被绑成时间上界，结果会把全部支出算成小额。
-        var total = 0L
-        store.readableDatabase.rawQuery(
-            "SELECT ${ReimbursementStore.statisticalAmountSql()} FROM records r " +
-                "WHERE $where AND r.direction='EXPENSE'",
+        // 阈值是编译期常量，直接拼进 SQL；占位符只留给用户输入，
+        // 否则在既有 where 后面追加参数时容易把阈值绑成时间上界。
+        val amount = ReimbursementStore.statisticalAmountSql()
+        val threshold = ConsumerIndicesCalculator.LATTE_MAX_CENTS
+        return store.readableDatabase.rawQuery(
+            "SELECT COALESCE(SUM(CASE WHEN $amount BETWEEN 1 AND $threshold THEN $amount ELSE 0 END),0) " +
+                "FROM records r WHERE $where AND r.direction='EXPENSE'",
             args,
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val amount = cursor.getLong(0)
-                if (amount in 1..ConsumerIndicesCalculator.LATTE_MAX_CENTS) total += amount
-            }
-        }
-        return total
+        ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
     }
 
     /** 净资产：只算计入资产的账户，信用卡欠款（LIABILITY）会拉低可支撑的月数。 */

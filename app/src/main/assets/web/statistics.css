@@ -121,9 +121,13 @@
 .index-label{font-size:11px;line-height:1.4;color:#7b8b9d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .index-value{font-size:22px;font-weight:650;line-height:1.15;color:#173b33;font-variant-numeric:tabular-nums;letter-spacing:-.4px}
 .index-tag{align-self:flex-start;font-size:10px;line-height:1.7;padding:0 7px;border-radius:20px;background:#e1f3ee;color:#268c76}
-/* 刻度条只做对比参考，不承载含义：数值本身已经写在上面。 */
-.index-bar{display:block;height:5px;margin-top:5px;border-radius:4px;background:#e4ebee;overflow:hidden}
-.index-bar i{display:block;height:100%;width:0;border-radius:4px;background:linear-gradient(90deg,#49b9a1,#28a387);transition:width .3s}
+/* 分格刻度只做对比参考，不承载含义：数值本身已经写在上面。 */
+.index-bar{display:flex;gap:2px;height:8px;margin-top:5px}
+.index-bar i{flex:1;min-width:0;border-radius:1px;background:#e4ebee;transition:background-color .25s}
+.index-bar i.lit{background:#2aa889}
+/* 印章斜着盖上去，靠描边和字距做出印泥感，不额外加载图片。 */
+.stats-indices-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.index-seal{flex-shrink:0;transform:rotate(-6deg);padding:1px 8px;border:2px solid #2b7a67;outline:1px solid #2b7a6766;outline-offset:2px;color:#2b7a67;font-size:11px;line-height:1.6;letter-spacing:.12em;white-space:nowrap}
 .index-hint{font-size:10px;line-height:1.5;color:#96a1b1}
 /* 不可计算时整卡降权，避免把「—」读成一个真实的低值。 */
 .index-card.index-unavailable .index-value{color:#a8b2c0}

@@ -32,6 +32,14 @@ data class ConsumerIndices(
 )
 
 /**
+ * 体检结论：一枚印章加一句点评。
+ *
+ * 印章由固定优先级链选出，第一个命中的就是结果；同一份账单每次打开看到的都一样，
+ * 不做随机轮换，避免用户以为数据变了。
+ */
+data class ConsumerVerdict(val seal: String, val comment: String)
+
+/**
  * 消费指数计算。
  *
  * 全部是纯函数：不读数据库、不看时区，输入已聚合好的分币金额。
@@ -109,6 +117,42 @@ object ConsumerIndicesCalculator {
             latte = share(input.smallExpenseCents, input.expenseCents, LATTE_TIERS),
             survival = survival(input.netWorthCents, denominator),
         )
+    }
+
+    /**
+     * 体检结论。优先级从"存款告急"到"消费均衡"，第一个命中的就是结果；
+     * 没有支出数据时不盖章，避免给空账本下一个结论。
+     */
+    fun verdict(indices: ConsumerIndices): ConsumerVerdict? {
+        val engel = indices.engel.value ?: return null
+        val hedonism = indices.hedonism.value ?: 0.0
+        val latte = indices.latte.value ?: 0.0
+        val months = indices.survival.value
+
+        return when {
+            months != null && months < 1 ->
+                ConsumerVerdict("余粮告急", "存款撑不满一个月，接下来每笔支出都值得停三秒。")
+            hedonism >= 0.4 && months != null && months < 3 ->
+                ConsumerVerdict("精致穷", "取悦自己的钱花得痛快，家底却在肉眼可见地变薄。")
+            hedonism < 0.1 && latte < 0.15 && engel >= 0.5 ->
+                ConsumerVerdict("低欲主义", "几乎没有非必要开销，账单朴素得像一份苦行记录。")
+            hedonism >= 0.4 && latte < 0.2 ->
+                ConsumerVerdict("该省省该花花", "小钱抠得紧，心头好一笔到位，消费重心很明确。")
+            latte >= 0.5 ->
+                ConsumerVerdict("碎钞机", "没有大件，全是二十元以下的小额把预算磨成了渣。")
+            engel >= 0.6 ->
+                ConsumerVerdict("温饱边缘", "开销高度集中在吃饭上，其余项目几乎看不到。")
+            hedonism >= 0.4 ->
+                ConsumerVerdict("享乐派", "购物与娱乐占了不小比重，日子过得有滋味。")
+            hedonism < 0.1 && latte < 0.15 ->
+                ConsumerVerdict("极简主义", "物欲压得很低，每笔支出都落在刚需上。")
+            months != null && months >= 6 && hedonism < 0.25 ->
+                ConsumerVerdict("仓鼠型选手", "进多出少，余粮越囤越厚，抗风险能力不低。")
+            months != null && months >= 12 ->
+                ConsumerVerdict("储备充裕", "账面粮草足够从容，怎么花都不慌。")
+            else ->
+                ConsumerVerdict("消费均衡", "各项比例都落在常规区间，没有明显偏科。")
+        }
     }
 
     /** 按一级分类名取金额；未命中返回 0，由占比函数决定是否可计算。 */

@@ -116,8 +116,9 @@ class LedgerTool(
             declaration.name, result.getString("status"), projectedCard, result.optString("message"), requiredMetric,
             (result.opt("feedbackCode") as? Number)?.toInt(), result.optBoolean("needsConfirmation"),
         )
-        // 本机查到结果不代表模型看到了统计值，正文来源要以实际放行的摘要为准。
-        onResult(declaration.name, result, "summary" in payload)
+        // 本机查到结果不代表模型看到了统计值：金额被单笔门扣下时只剩 kind 与期间，
+        // 这时不能算「有摘要」，否则模型会照着本地卡片写出一份它并未收到的数字正文。
+        onResult(declaration.name, result, AssistantOutbound.carriesNumbers(payload))
         return payload
     }
 }

@@ -105,13 +105,18 @@ class AssistantRedaction : AutoCloseable {
 
     private class UnknownPlaceholder : RuntimeException()
 
-    /** 只处理动态消息；system 人设与静态工具声明不是用户数据。 */
-    fun protect(body: JSONObject): JSONObject {
+    /**
+     * 只处理动态消息；system 人设与静态工具声明不是用户数据。
+     * [rawIndex] 是用户本轮明确同意原样发送的那一条 user 消息：按位置指定（不比较文本猜测来源），
+     * 只有它会跳过遮盖，其余消息照常遮盖。
+     */
+    fun protect(body: JSONObject, rawIndex: Int? = null): JSONObject {
         val copy = JSONObject(body.toString())
         val messages = copy.getJSONArray("messages")
         val callIds = mutableMapOf<String, ArrayDeque<String>>()
         var nextCallId = 0
         for (index in 0 until messages.length()) {
+            if (index == rawIndex) continue
             val message = messages.getJSONObject(index)
             when (message.getString("role")) {
                 "system" -> continue
@@ -182,7 +187,7 @@ class AssistantRedaction : AutoCloseable {
         // 日期不能抢先匹配长号码里的片段；连续分隔数字不能当作月日。
         val DATE = Regex("(?<![0-9-])(?:\\d{4}-\\d{2}-\\d{2}|\\d{1,2}-\\d{1,2})(?![0-9Xx-])")
         val HISTORY_DATE = Regex("(?<![0-9])(?:\\d{4}[-/.．。年]\\d{1,2}(?:[-/.．。月]\\d{1,2}日?)?|\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}月\\d{1,2}日?)(?![0-9])")
-        val HISTORY_AMOUNT = Regex("(?<![\\p{N}_])(?:[¥￥]\\s*\\d[\\d,]*(?:\\.\\d{1,2})?|\\d[\\d,]*\\.\\d{1,2}|\\d[\\d,]{2,})(?:\\s*(?:元|块|人民币))?")
+        val HISTORY_AMOUNT = Regex("(?<![\\p{N}_])(?:[¥￥]\\s*\\d[\\d,]*(?:\\.\\d{1,2})?|\\d[\\d,]*\\s*(?:元|块|人民币)|\\d[\\d,]*\\.\\d{1,2}|\\d[\\d,]{2,})(?:\\s*(?:元|块|人民币))?")
         val HISTORY_VALUES = Regex("(?:${HISTORY_DATE.pattern})|(?:${HISTORY_AMOUNT.pattern})")
         // 按整段识别数字，避免长号码、多种空白及全角数字只遮住一部分。
         val NUMBER = Regex("\\p{Nd}+(?:[\\p{Zs}\\t\\p{Pd}_.．。]+\\p{Nd}+)*[XxＸｘ]?")

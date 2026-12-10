@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -105,7 +106,12 @@ object AssistantOutbound {
             .put("content", JSONObject(payload).toString())
     }
 
-    /** 仅允许各工具对应的统计字段。分组按原顺序匿名发送，名称及筛选条件留在手机。 */
+    /**
+     * 仅允许各工具对应的统计字段。分组按原顺序匿名发送，名称及筛选条件留在手机。
+     * 能直接反推出单笔金额的汇总（一组只有一笔）只发笔数与期间，金额由本机卡片作答。
+     * [localProjection] 表示入参是本机工具已经投影过的统计摘要：金额在第一次投影时已按本机计数扣过，
+     * 这里不能再按「缺少笔数」二次扣减，否则安全的两笔汇总会被连带剥掉。
+     */
     internal fun toolPayload(
         tool: String,
         status: String?,
@@ -114,6 +120,7 @@ object AssistantOutbound {
         requiredMetric: String = "amount",
         feedbackCode: Int? = null,
         needsConfirmation: Boolean = false,
+        localProjection: Boolean = false,
     ): Map<String, Any> {
         val safeStatus = status?.takeIf { it in toolStatuses } ?: "unavailable"
         val payload = linkedMapOf<String, Any>("status" to safeStatus)
@@ -179,26 +186,29 @@ object AssistantOutbound {
             when (kind) {
                 "summary" -> {
                     val metric = requiredMetric.takeIf { it in setOf("amount", "count", "both", "balance") } ?: "amount"
-                    when (metric) {
-                        "balance" -> {
+                    val totals = card.optJSONObject("totals")
+                    if (metric == "balance") {
+                        // 期间只有一笔收支时，结余就是那笔账单金额；此时不带任何金额字段。
+                        val records = (totals?.optInt("incomeCount") ?: 0) + (totals?.optInt("expenseCount") ?: 0)
+                        if (localProjection || records > 1) {
                             put("metric", "balance")
-                            card.optJSONObject("totals")?.let { totals -> put("totals", numbers(totals, "balance")) }
+                            putTotals(totals, "balance")
                         }
-                        else -> {
-                            val direction = card.optString("direction")
-                            if (direction !in setOf("EXPENSE", "INCOME")) return@buildMap
-                            put("direction", direction)
-                            val keys = when (metric) {
-                                "count" -> listOf(if (direction == "INCOME") "incomeCount" else "expenseCount")
-                                "both" -> listOf(
-                                    if (direction == "INCOME") "income" else "expense",
-                                    if (direction == "INCOME") "incomeCount" else "expenseCount",
-                                )
-                                else -> listOf(if (direction == "INCOME") "income" else "expense")
-                            }
-                            put("metric", metric)
-                            card.optJSONObject("totals")?.let { totals -> put("totals", numbers(totals, *keys.toTypedArray())) }
+                    } else {
+                        val direction = card.optString("direction")
+                        if (direction !in setOf("EXPENSE", "INCOME")) return@buildMap
+                        put("direction", direction)
+                        put("metric", metric)
+                        val amountKey = if (direction == "INCOME") "income" else "expense"
+                        val countKey = if (direction == "INCOME") "incomeCount" else "expenseCount"
+                        // 笔数始终安全；金额只在至少两笔时才不暴露单笔。
+                        val amounts = if (totals == null) emptyList() else safeAmounts(totals, localProjection, amountKey to countKey)
+                        val keys = when (metric) {
+                            "count" -> listOf(countKey)
+                            "both" -> amounts + listOf(countKey)
+                            else -> amounts
                         }
+                        putTotals(totals, *keys.toTypedArray())
                     }
                 }
                 "breakdown" -> {
@@ -209,13 +219,21 @@ object AssistantOutbound {
                         if (it.length() >= 10) put("truncated", true)
                     }
                     put("rows", items(card, "rows", 10) { row ->
-                        if (requiredMetric == "count") numbers(row, "count")
-                        else if (requiredMetric == "both") numbers(row, "amount", "count")
-                        else numbers(row, "amount")
+                        // 只有一笔的分组金额就是那笔账单，整行金额不发送；本机卡片仍完整展示。
+                        val amounts = safeAmounts(row, localProjection, "amount" to "count")
+                        when (requiredMetric) {
+                            "count" -> numbers(row, "count")
+                            "both" -> numbers(row, *(amounts + "count").toTypedArray())
+                            else -> numbers(row, *amounts.toTypedArray())
+                        }
                     })
                 }
                 "compare" -> {
-                    putAll(numbers(card, "current", "base", "delta", "ratio"))
+                    // 任一期只有一笔时，本期、基期与差额都能反推出那笔金额，金额整组留在手机。
+                    val counted = card.optString("metric") == "count"
+                    if (counted || localProjection || (card.optInt("currentCount") > 1 && card.optInt("baseCount") > 1)) {
+                        putAll(numbers(card, "current", "base", "delta", "ratio"))
+                    }
                     putEnum(card, "trend", "higher", "lower", "flat")
                     putEnum(card, "metric", "amount", "count")
                     putAll(dates(card, "baseFrom", "baseThrough"))
@@ -226,13 +244,21 @@ object AssistantOutbound {
                         put("metric", "count")
                         putAll(numbers(card, "count"))
                     } else {
-                        putAll(numbers(card, "current", "base", "delta", "ratio", "previousDelta"))
+                        // 本期或任一基期只有一笔记录时，金额与差额都能反推出那笔账单。
+                        val basePeriods = card.optJSONArray("basePeriods")
+                        val unsafeBase = basePeriods == null || basePeriods.length() == 0 ||
+                            (0 until basePeriods.length()).any { (basePeriods.optJSONObject(it)?.optInt("count") ?: 0) <= 1 }
+                        if (localProjection || card.optInt("count") > 1 && !unsafeBase) {
+                            putAll(numbers(card, "current", "base", "delta", "ratio", "previousDelta"))
+                        }
                         putEnum(card, "trend", "higher", "lower", "flat")
                         if (requiredMetric == "both") putAll(numbers(card, "count"))
                         put("basePeriods", items(card, "basePeriods", 3) { dates(it, "from", "through") })
+                        // 分组 delta 只有本期计数，无法证明该分类基期不是单笔，一律扣住。
                         put("rows", items(card, "rows", 3) { row ->
-                            if (requiredMetric == "both") numbers(row, "amount", "count", "delta")
-                            else numbers(row, "amount", "delta")
+                            val amounts = safeAmounts(row, localProjection, "amount" to "count")
+                            if (requiredMetric == "both") numbers(row, *(amounts + "count").toTypedArray())
+                            else numbers(row, *amounts.toTypedArray())
                         })
                     }
                 }
@@ -240,17 +266,27 @@ object AssistantOutbound {
                     putEnum(card, "groupBy", "week", "month")
                     val balance = requiredMetric == "balance"
                     if (balance) put("metric", "balance")
-                    put("series", items(card, "series", 200) {
-                        dates(it, "from", "through") + when {
-                            // 只问结余时每期只给本机算好的净额；回放时卡片已只剩净额，直接沿用。
+                    put("series", items(card, "series", 200) { bucket ->
+                        dates(bucket, "from", "through") + when {
+                            // 只问结余时每期只给本机算好的净额；一期不足两笔时净额就是单笔金额。
                             balance -> {
-                                val existing = it.opt("balance")
-                                if (existing is Number) mapOf("balance" to existing)
-                                else mapOf("balance" to (it.optLong("income", 0L) - it.optLong("expense", 0L)))
+                                if (!localProjection && bucket.optInt("incomeCount") + bucket.optInt("expenseCount") <= 1) {
+                                    emptyMap()
+                                } else {
+                                    val existing = bucket.opt("balance")
+                                    when {
+                                        existing is Number -> mapOf("balance" to existing)
+                                        localProjection -> emptyMap() // 首次投影扣下的净额不能在回放时补成零。
+                                        else -> mapOf("balance" to (bucket.optLong("income", 0L) - bucket.optLong("expense", 0L)))
+                                    }
+                                }
                             }
-                            requiredMetric == "count" -> numbers(it, "incomeCount", "expenseCount")
-                            requiredMetric == "both" -> numbers(it, "income", "expense", "incomeCount", "expenseCount")
-                            else -> numbers(it, "income", "expense")
+                            else -> {
+                                val amounts = safeAmounts(bucket, localProjection, "income" to "incomeCount", "expense" to "expenseCount")
+                                // 笔数始终安全；只问金额的轮次不能借趋势多发送笔数。
+                                val keys = if (requiredMetric == "amount") amounts else amounts + listOf("incomeCount", "expenseCount")
+                                numbers(bucket, *keys.toTypedArray())
+                            }
                         }
                     })
                 }
@@ -273,6 +309,37 @@ object AssistantOutbound {
             }
         }
     }
+
+    /**
+     * 一组金额只有在至少包含两笔记录时才不暴露单笔：只有一笔的汇总等于那笔账单本身。
+     * 按「金额字段 → 同组笔数字段」成对给出，返回可安全发送的金额字段。
+     * [trusted] 为 true 时入参是本机已经投影过的结果（见 [toolPayload]），金额原样放行。
+     */
+    private fun safeAmounts(source: JSONObject, trusted: Boolean, vararg pairs: Pair<String, String>): List<String> =
+        pairs.filter { (_, countKey) -> trusted || source.optInt(countKey) > 1 }.map { (amountKey, _) -> amountKey }
+
+    /** 金额全部被扣下时不发送空对象，避免模型把缺少的字段当成 0 元。 */
+    private fun MutableMap<String, Any>.putTotals(totals: JSONObject?, vararg keys: String) {
+        val values = totals?.let { numbers(it, *keys) } ?: return
+        if (values.isNotEmpty()) put("totals", values)
+    }
+
+    /**
+     * 模型是否真的拿到了可引用的统计值。只剩 kind、期间时不能算「有摘要」，
+     * 否则金额被单笔门扣下后模型仍会写出一份像模像样的数字正文。
+     */
+    internal fun carriesNumbers(payload: Map<String, Any>): Boolean {
+        val summary = payload["summary"] as? Map<*, *> ?: return false
+        fun containsNumber(value: Any?): Boolean = when (value) {
+            is Number -> true
+            is Map<*, *> -> value.values.any(::containsNumber)
+            is Collection<*> -> value.any(::containsNumber)
+            else -> false
+        }
+        return summary.any { (key, value) -> key in NUMBER_KEYS && containsNumber(value) }
+    }
+
+    private val NUMBER_KEYS = setOf("totals", "rows", "series", "current", "base", "count", "balance", "delta", "ratio")
 
     private fun dates(source: JSONObject, vararg keys: String): Map<String, String> = buildMap {
         for (key in keys) {
@@ -341,6 +408,32 @@ interface AssistantTransport {
 
     /** 空流表示不支持流式。已发出的回复须以成功 finish_reason 或 [streamDone] 明确结束。 */
     fun stream(url: String, apiKey: String, body: JSONObject): Flow<JSONObject> = emptyFlow()
+
+    /**
+     * 附加一个「这次还能不能发」的检查。每个实际 HTTP 请求打开连接前都要重新问一次，
+     * 撤权后抛 [AssistantAuthorizationException]，既不重试也不外发任何内容。
+     */
+    fun authorized(check: () -> Boolean): AssistantTransport = AuthorizedTransport(this, check)
+}
+
+/** 自定义实现的默认包装：每次 complete / stream 前检查一次，假传输因此和真实实现同样受控。 */
+private class AuthorizedTransport(
+    private val delegate: AssistantTransport,
+    private val check: () -> Boolean,
+) : AssistantTransport {
+    override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject {
+        requireAuthorized(check)
+        return delegate.complete(url, apiKey, body)
+    }
+
+    override fun stream(url: String, apiKey: String, body: JSONObject): Flow<JSONObject> = flow {
+        requireAuthorized(check)
+        delegate.stream(url, apiKey, body).collect { emit(it) }
+    }
+}
+
+private fun requireAuthorized(check: () -> Boolean) {
+    if (!check()) throw AssistantAuthorizationException()
 }
 
 /** 只读查询可以安全重试一次；认证和限流重试只会加重问题，协议错误重试也没意义。 */
@@ -352,9 +445,36 @@ internal fun retryableFailure(error: Throwable): Boolean = when (error) {
 
 /** 零依赖 HTTP 实现；超时同时限制连接与读取，取消时中断协程。 */
 class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTransport {
+    /** 每次打开连接前重新验权；默认放行，只有 [authorized] 包装后才会拦截。 */
+    private var guard: () -> Boolean = { true }
+
+    /** 本实现自带重试、流式重连和流式回退，检查下沉到每次打开连接前，不再套一层装饰器。 */
+    override fun authorized(check: () -> Boolean): AssistantTransport =
+        HttpAssistantTransport(timeoutMs).also { it.guard = check }
+
     private companion object {
         // 只重试一次，间隔半秒；避免把上游抖动放大成请求风暴。
         const val RETRY_DELAY_MS = 500L
+    }
+
+    /** 打开连接前重新验权；撤权后连 socket 都不建立。 */
+    private fun open(url: String, apiKey: String, accept: String? = null): HttpURLConnection {
+        if (!guard()) throw AssistantAuthorizationException()
+        val parsed = URL(url)
+        require(parsed.protocol == "http" || parsed.protocol == "https") { "仅支持 HTTP 或 HTTPS 地址" }
+        return (parsed.openConnection() as HttpURLConnection).apply {
+            // 用户同意的是界面上展示的地址，服务端重定向不能自动带走问句或凭据。
+            instanceFollowRedirects = false
+            requestMethod = "POST"
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            // 部分中转/CDN 会强制压缩，未解压的响应无法解析，这里明确要求原样传输。
+            setRequestProperty("Accept-Encoding", "identity")
+            if (accept != null) setRequestProperty("Accept", accept)
+        }
     }
 
     override suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
@@ -369,18 +489,7 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
     }
 
     private suspend fun completeOnce(url: String, apiKey: String, body: JSONObject): JSONObject {
-        val parsed = URL(url)
-        require(parsed.protocol == "http" || parsed.protocol == "https") { "仅支持 HTTP 或 HTTPS 地址" }
-        val connection = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            // 部分中转/CDN 会强制压缩，未解压的响应无法解析，这里明确要求原样传输。
-            setRequestProperty("Accept-Encoding", "identity")
-        }
+        val connection = open(url, apiKey)
         return try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             coroutineContext.ensureActive()
@@ -413,18 +522,7 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
     }.flowOn(Dispatchers.IO)
 
     private fun streamOnce(url: String, apiKey: String, body: JSONObject, onEmit: () -> Unit): Flow<JSONObject> = flow {
-        val parsed = URL(url)
-        require(parsed.protocol == "http" || parsed.protocol == "https") { "仅支持 HTTP 或 HTTPS 地址" }
-        val connection = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Accept", "text/event-stream")
-            setRequestProperty("Accept-Encoding", "identity")
-        }
+        val connection = open(url, apiKey, "text/event-stream")
         try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
@@ -459,3 +557,6 @@ class AssistantServiceException : Exception("模型服务返回错误")
 
 /** 返回内容不是可解析的 JSON，通常是服务地址填错或不是 OpenAI 兼容接口。 */
 class AssistantProtocolException(message: String) : Exception(message)
+
+/** 发送授权在两次请求之间被撤销；文案是固定中文，不含请求内容，可直接交给 Controller.failureText 展示。 */
+class AssistantAuthorizationException : Exception("发送授权已失效，请重新确认发送范围")

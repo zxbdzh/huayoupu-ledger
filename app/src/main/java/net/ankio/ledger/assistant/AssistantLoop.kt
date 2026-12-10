@@ -33,13 +33,24 @@ internal class AssistantLoop(
     private val completionFeedback: () -> String? = { null },
     /** 流式增量回调：每段正文到达时通知调用方，用于界面边生成边显示。 */
     private val onDelta: (String) -> Unit = {},
+    /**
+     * 用户本轮明确同意按原样发送的输入。原话只作为单独一条 user 消息追加在受控上下文之后：
+     * 不并入 prompt、不写进历史或工具结果，也不靠比较文本猜测来源。
+     */
+    private val rawQuestion: String? = null,
 ) {
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
 
     suspend fun run(system: String, prompt: String): LoopOutcome {
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", system))
-            .put(JSONObject().put("role", "user").put("content", prompt))
+        // 只有原话的一轮不再补一条空 user 消息，避免服务端把空内容当成坏请求。
+        if (prompt.isNotBlank()) messages.put(JSONObject().put("role", "user").put("content", prompt))
+        // 原话按位置标记：只跳过这一条的遮盖，上下文、工具结果与模型回放照常受保护。
+        val rawIndex = rawQuestion?.takeIf(String::isNotBlank)?.let {
+            messages.put(JSONObject().put("role", "user").put("content", it))
+            messages.length() - 1
+        }
         var rounds = 0
         var feedbackSent = false
         val trace = JSONArray()
@@ -47,7 +58,7 @@ internal class AssistantLoop(
             rounds++
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val reply = try {
-                transport.readReply(endpoint, apiKey, true, declarations, { stream -> body(messages, stream) }, onDelta)
+                transport.readReply(endpoint, apiKey, true, declarations, { stream -> body(messages, stream, rawIndex) }, onDelta)
             } catch (error: AssistantReplyException) {
                 return LoopOutcome("", error.message, tools = trace)
             } catch (_: AssistantServiceException) {
@@ -81,12 +92,15 @@ internal class AssistantLoop(
                     .put("ms", System.currentTimeMillis() - started)
                     .put("status", payload["status"] as? String ?: "unavailable"))
                 // 本机工具输出先按允许字段投影，再按原调用标识回放。
+                // 投影返回的是 Map，必须按 Map 重建 JSON；Map.toString() 不是 JSON，解析会抛异常。
+                // 这里拿到的是本机工具已经投影过的摘要，金额已按真实计数扣过，不能再二次扣减。
                 val replay = AssistantOutbound.toolPayload(
                     name, payload["status"] as? String,
-                    (payload["summary"] as? Map<*, *>)?.let { JSONObject(it.toString()) },
+                    (payload["summary"] as? Map<*, *>)?.let { JSONObject(it) },
                     payload["message"] as? String, requiredMetric,
                     (payload["feedbackCode"] as? Number)?.toInt(),
                     (payload["needsConfirmation"] as? Boolean) == true,
+                    localProjection = true,
                 )
                 messages.put(JSONObject().put("role", "tool").put("tool_call_id", call.id)
                     .put("content", JSONObject(replay).toString()))
@@ -95,7 +109,7 @@ internal class AssistantLoop(
         return LoopOutcome("", "查询步骤太多，换个更具体的问法试试", tools = trace)
     }
 
-    private fun body(messages: JSONArray, stream: Boolean): JSONObject {
+    private fun body(messages: JSONArray, stream: Boolean, rawIndex: Int?): JSONObject {
         val body = JSONObject().put("model", model).put("temperature", 0).put("messages", messages)
         if (declarations.isNotEmpty()) {
             body.put("tools", JSONArray().apply {
@@ -105,7 +119,7 @@ internal class AssistantLoop(
             })
         }
         body.put("stream", stream)
-        val protected = redaction.protect(body)
+        val protected = redaction.protect(body, rawIndex)
         AssistantOutbound.validate(protected)
         return protected
     }

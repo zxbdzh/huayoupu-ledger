@@ -141,6 +141,8 @@ dependencies {
     implementation(project(":paddle-ocr-sdk"))
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // 助手用严格 JSON 校验工具参数，沿用运行时已解析的 Gson 版本。
+    implementation("com.google.code.gson:gson:2.12.1")
     // WebDAV 需要 PROPFIND 等 HttpURLConnection 不支持的请求方法；版本与 ADK 传递依赖保持一致。
     implementation("com.squareup.okhttp3:okhttp:5.3.2")
     // 评估用：ADK Kotlin Android 核心与 OpenAI 兼容接入，验证依赖树能否在 AGP 9 下解析。

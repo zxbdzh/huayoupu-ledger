@@ -987,6 +987,7 @@ class AssistantRuntimeTest {
                     val choice = JSONObject().put("delta", JSONObject().put("content", part))
                     emit(JSONObject().put("choices", org.json.JSONArray().put(choice)))
                 }
+                emit(streamDone)
             }
         }
         val result = runBlocking {
@@ -2055,7 +2056,7 @@ class AssistantRuntimeTest {
                 error("非空流不得重试")
 
             override fun stream(url: String, apiKey: String, body: JSONObject) = kotlinx.coroutines.flow.flow {
-                emit(JSONObject("""{"choices":[{"delta":{"content":"已成功调高预算","tool_calls":[{"index":0,"id":"call_write","function":{"name":"ledger_set_budget","arguments":"{}"}}]}}]}"""))
+                emit(JSONObject("""{"choices":[{"delta":{"content":"已成功调高预算","tool_calls":[{"index":0,"id":"call_write","function":{"name":"ledger_set_budget","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"""))
             }
         }
         val result = runBlocking {

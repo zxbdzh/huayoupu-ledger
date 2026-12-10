@@ -373,7 +373,7 @@ class AssistantRuntime(
                 if (failure != null) return AssistantResult(status = failure.status, explanation = failure.message)
                 if (error != null) {
                     cards.values.toList().takeLast(MAX_CARDS).forEach(onCard)
-                    return AssistantResult("failed", error = "解释没有返回，可查看本机依据或重试", detail = "EventError")
+                    return AssistantResult("failed", error = error, detail = "EventError")
                 }
                 // 逐月正文与证据采用同一查询结果，不能因模型漏列月份或卡片标记而丢失。
                 // 多目标（逐月 + 预算对比）以逐月为准，缺口在正文里说明，不因问句含比较词就丢掉逐月结果。

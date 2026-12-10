@@ -52,30 +52,14 @@ class AssistantModel(
             if (context.isNotBlank()) system?.put("content", system.getString("content") + "\n" + context)
             return redaction.protect(outbound).also(AssistantOutbound::validate)
         }
-        suspend fun generateResponse(): LlmResponse = if (!stream) {
-            AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
-        } else {
-            val text = StringBuilder()
-            val calls = mutableMapOf<Int, AssistantOutbound.FunctionCallDraft>()
-            try {
-                transport.stream(url, apiKey, requestBody(true)).collect { chunk ->
-                    if (chunk.has("error")) throw AssistantServiceException()
-                    text.append(AssistantOutbound.textDelta(chunk))
-                    AssistantOutbound.accumulate(chunk, calls)
-                }
-                val finalCalls = calls.toSortedMap().values.map { it.toCall() }
-                if (text.isBlank() && finalCalls.isEmpty()) {
-                    AssistantOutbound.response(transport.complete(url, apiKey, requestBody(false)), ::acceptsTool)
-                } else if (finalCalls.any { !acceptsTool(it.name) }) {
-                    // 同一响应夹带未声明工具时，连附带文字也丢弃，避免把模型声称的代办成功展示出来。
-                    AssistantOutbound.response("未执行任何修改。", emptyList())
-                } else {
-                    AssistantOutbound.response(text.toString(), finalCalls)
-                }
-            } catch (_: AssistantServiceException) {
-                // 上游业务失败不是空流，不能重发；返回受控事件让运行层保住本机卡片。
-                AssistantOutbound.serviceError()
-            }
+        suspend fun generateResponse(): LlmResponse = try {
+            val reply = transport.readReply(url, apiKey, stream, declarations, ::requestBody)
+            if (reply.calls.any { !acceptsTool(it.name) }) AssistantOutbound.response("未执行任何修改。", emptyList())
+            else AssistantOutbound.response(reply.text, reply.calls)
+        } catch (error: AssistantReplyException) {
+            LlmResponse.builder().errorMessage(error.message).build()
+        } catch (_: AssistantServiceException) {
+            AssistantOutbound.serviceError()
         }
         var response = generateResponse()
         // 只在模型准备结束且缺证据时补一次反馈；工具仍由下一次模型响应选择，总查询预算不变。

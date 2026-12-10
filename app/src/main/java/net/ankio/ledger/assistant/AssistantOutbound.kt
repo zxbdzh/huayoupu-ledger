@@ -326,68 +326,6 @@ object AssistantOutbound {
     /** 上游错误可能回显请求，不能进入 ADK 事件或日志。 */
     fun serviceError(): LlmResponse = LlmResponse.builder().errorMessage("模型服务返回错误").build()
 
-    /** 把 OpenAI 兼容响应转成 ADK 的 LlmResponse；工具调用与文本都走 Part。 */
-    fun response(raw: JSONObject, acceptsTool: (String) -> Boolean = { true }): LlmResponse {
-        if (raw.has("error")) return serviceError()
-        val message = raw.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
-        val parts = mutableListOf<Part>()
-        // OpenAI 兼容响应在没有文本时把 content 设为 null，不能当成字符串 "null" 发回去。
-        message?.opt("content")?.takeIf { it != JSONObject.NULL }?.toString()?.trim()
-            ?.takeIf { it.isNotEmpty() && it != "null" }?.let { parts += Part(text = it) }
-        message?.optJSONArray("tool_calls")?.let { calls ->
-            for (i in 0 until calls.length()) {
-                val call = calls.optJSONObject(i) ?: continue
-                val fn = call.optJSONObject("function") ?: continue
-                val name = fn.optString("name")
-                if (!acceptsTool(name)) return response("未执行任何修改。", emptyList())
-                val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrDefault(JSONObject())
-                parts += Part(functionCall = FunctionCall(
-                    name = name,
-                    args = args.keys().asSequence().associateWith { args.get(it) },
-                    id = call.optString("id").takeIf { it.isNotBlank() },
-                ))
-            }
-        }
-        return LlmResponse.builder().content(Content(role = "model", parts = parts)).build()
-    }
-
-    /** 流式分片里的文本增量；首片常带 content:null，不能当成字符串 "null" 显示。 */
-    fun textDelta(chunk: JSONObject): String =
-        chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
-            ?.opt("content")?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
-
-    /** 工具调用在流式响应里被拆成多片，只能按 index 累加后再拼回完整调用。 */
-    fun accumulate(chunk: JSONObject, calls: MutableMap<Int, FunctionCallDraft>): Boolean {
-        val deltas = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
-            ?.optJSONArray("tool_calls") ?: return false
-        for (i in 0 until deltas.length()) {
-            val delta = deltas.optJSONObject(i) ?: continue
-            val draft = calls.getOrPut(delta.optInt("index", i)) { FunctionCallDraft() }
-            delta.optString("id").takeIf { it.isNotBlank() }?.let { draft.id = it }
-            val fn = delta.optJSONObject("function")
-            fn?.optString("name")?.takeIf { it.isNotBlank() }?.let { draft.name = it }
-            fn?.optString("arguments")?.takeIf { it.isNotEmpty() }?.let { fragment ->
-                // 少数中转站按累计方式回传参数（每片都是完整 JSON），直接追加会拼出无效参数。
-                if (fragment.startsWith("{") && runCatching { JSONObject(draft.arguments.toString()) }.isSuccess) {
-                    draft.arguments.setLength(0)
-                }
-                draft.arguments.append(fragment)
-            }
-        }
-        return true
-    }
-
-    class FunctionCallDraft {
-        var id: String? = null
-        var name: String = ""
-        val arguments = StringBuilder()
-
-        fun toCall(): FunctionCall {
-            val args = runCatching { JSONObject(arguments.toString()) }.getOrDefault(JSONObject())
-            return FunctionCall(name = name, args = args.keys().asSequence().associateWith { args.get(it) }, id = id)
-        }
-    }
-
     /** 流式结束后把累计文本和工具调用拼成一次完整响应，ADK 只看到普通的一次模型返回。 */
     fun response(text: String, calls: List<FunctionCall>): LlmResponse {
         val parts = mutableListOf<Part>()
@@ -401,7 +339,7 @@ object AssistantOutbound {
 interface AssistantTransport {
     suspend fun complete(url: String, apiKey: String, body: JSONObject): JSONObject
 
-    /** 流式分片。默认不支持，模型层会回落到 [complete]。 */
+    /** 空流表示不支持流式。已发出的回复须以成功 finish_reason 或 [streamDone] 明确结束。 */
     fun stream(url: String, apiKey: String, body: JSONObject): Flow<JSONObject> = emptyFlow()
 }
 
@@ -451,7 +389,7 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
             val text = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             coroutineContext.ensureActive()
             // 服务地址填错时常返回 HTML 错误页，这里给出可照做的提示而不是笼统的中断。
-            runCatching { JSONObject(text) }.getOrElse { throw AssistantProtocolException("模型服务返回的不是有效数据") }
+            parseAssistantObject(text) ?: throw AssistantProtocolException("模型服务返回的不是有效数据")
         } finally {
             connection.disconnect()
         }
@@ -496,13 +434,15 @@ class HttpAssistantTransport(private val timeoutMs: Int = 30_000) : AssistantTra
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     val data = line.removePrefix("data:").trim()
-                    if (data == "[DONE]") break
-                    if (data.isEmpty()) continue
-                    // 心跳或非 JSON 的行直接跳过，避免一行坏数据中断整段回复。
-                    runCatching { JSONObject(data) }.getOrNull()?.let {
-                        onEmit()
-                        emit(it)
+                    if (data == "[DONE]") {
+                        emit(streamDone)
+                        break
                     }
+                    if (data.isEmpty()) continue
+                    // SSE 注释行已跳过。损坏的数据帧可能含工具参数，不能丢掉后继续执行。
+                    val frame = parseAssistantObject(data) ?: throw AssistantReplyException("模型回复中断，请重试")
+                    onEmit()
+                    emit(frame)
                 }
             }
         } finally {

@@ -177,18 +177,22 @@ const AssistantScreen = (() => {
     if (turns.length === 0) {
       renderedTurns = 0;
       const name = snapshot?.memory?.active ? snapshot.memory.name : '';
+      const starters = [
+        ['fa-chart-simple', '上周哪类花得最多？'],
+        ['fa-calendar-days', '这个月比上个月多花了吗？'],
+        ['fa-wallet', '这个月的预算还剩多少？'],
+      ];
+      if (snapshot?.memory?.active && snapshot.memory.merchants.length) starters[2] = ['fa-book-open', '你记住了哪些商户？'];
       box.innerHTML = `<div class="asst-empty">
-        <p>${name ? `${escapeHtml(name)}，想查点什么？` : '试试这样问：'}</p>
-        <button type="button" data-q="上个月哪类花得最多">上个月哪类花得最多</button>
-        <button type="button" data-q="这个月和上个月比，支出多了还是少了">这个月和上个月比，支出多了还是少了</button>
-        <button type="button" data-q="最近三个月哪类开销涨得最快">最近三个月哪类开销涨得最快</button>
-        ${snapshot?.memory?.active && snapshot.memory.merchants.length ? '<button type="button" data-q="你记住了哪些商户？">你记住了哪些商户？</button>' : ''}
+        <span class="asst-welcome-mark" aria-hidden="true"><i class="fa-solid fa-book-open"></i></span>
+        <p>${name ? `${escapeHtml(name)}，` : ''}想从哪笔开销聊起？</p>
+        <div class="asst-starters">${starters.map(([icon, q]) => `<button type="button" data-q="${q}"><i aria-hidden="true" class="fa-solid ${icon}"></i><span>${q}</span><i aria-hidden="true" class="fa-solid fa-chevron-right"></i></button>`).join('')}</div>
       </div>`;
       // 首页例句不是用户手输原文，发送时按生成问句标记来源。
       box.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => send(b.dataset.q, true)));
       return;
     }
-    box.innerHTML = turns.map((turn, i) => renderTurn(turn, i >= renderedTurns, `${session.id}:${i}`)).join('');
+    box.innerHTML = turns.map((turn, i) => renderTurn(turn, i >= renderedTurns, `${session.id}:${i}`, turns[i - 1])).join('');
     renderedTurns = turns.length;
     box.querySelectorAll('[data-detail]').forEach((button) => {
       button.onclick = () => openDetail(JSON.parse(button.dataset.detail));
@@ -200,7 +204,7 @@ const AssistantScreen = (() => {
       const apply = (open) => {
         body.hidden = !open;
         button.setAttribute('aria-expanded', String(open));
-        button.textContent = open ? '收起统计' : `查看统计 (${body.children.length})`;
+        button.textContent = open ? '收起详情' : (button.dataset.label || '查看依据');
       };
       apply(expandedStats.has(key));
       button.onclick = () => {
@@ -279,7 +283,7 @@ const AssistantScreen = (() => {
         `<time>${label}</time></li>`;
     }).join('');
     const totalLabel = total >= 1000 ? `${(total / 1000).toFixed(1)} 秒` : `${total} 毫秒`;
-    return `<details class="asst-trace"><summary>用 ${tools.length} 个工具 · ${totalLabel}</summary><ul>${rows}</ul></details>`;
+    return `<details class="asst-trace"><summary>查询过程</summary><ul>${rows}</ul><small>共 ${tools.length} 次调用 · ${totalLabel}</small></details>`;
   }
 
   /** 澄清候选通常是字符串；reference 这类带本机对象的候选允许给出显示名和提交值。 */
@@ -292,19 +296,25 @@ const AssistantScreen = (() => {
       : String(candidate?.value || candidate?.label || candidate?.name || '');
   }
 
-  function renderTurn(turn, isNew, key) {
+  function renderTurn(turn, isNew, key, previous) {
     const state = turn.state || 'completed';
     const status = turn.status || '';
     const cards = turn.cards || [];
     // 行选择交给原生层时使用原始 turn.cards 下标；按类型过滤后不能重新编号。
     const indexed = cards.map((card, index) => ({ card, index }));
     const reports = indexed.filter((item) => item.card.kind === 'report').map((item) => item.card);
-    const stats = indexed.filter((item) => item.card.kind !== 'report');
+    // 新的明细回答以可见账单行为正文依据；旧快照的长说明和折叠入口照常可读。
+    const isInline = ({ card }) => card.kind === 'list' && card.presentation === 'inlineRecords' && card.rows?.length;
+    const records = indexed.filter(isInline);
+    const stats = indexed.filter((item) => item.card.kind !== 'report' && !isInline(item));
+    const evidenceLabel = stats.length === 1 ? ({summary:'看收支明细', breakdown:'看完整排行', trend:'看分期走势', list:'看账单明细', compare:'看对比详情'}[stats[0].card.kind] || '查看依据') : '查看查询依据';
+    const showTime = turn.createdAt && (!previous?.createdAt || day(turn.createdAt) !== day(previous.createdAt) ||
+      turn.createdAt - previous.createdAt >= 5 * 60 * 1000);
     // 每条说明带错误标记，失败文案单独着色，其余保持中性灰。
     const notes = [];
     // 已有流式文本时不再显示「正在查询」；卡片先到时换成整理说明的提示。
     if (state === 'running' && !turn.explanation) {
-      notes.push({ text: cards.length ? '查到了，正在整理…' : statusText('running') });
+      notes.push({ text: cards.length ? '查到了，正在整理…' : '正在回应…' });
     }
     else if (state === 'interrupted') notes.push({ text: '已停止查询' });
     else if (state === 'failed') notes.push({ text: turn.error || '这次没查成，可以重试', error: true });
@@ -323,24 +333,25 @@ const AssistantScreen = (() => {
       ? `${choicePrompt ? `<p class="asst-note">${escapeHtml(choicePrompt)}</p>` : ''}<div class="asst-choices">${choice.candidates.map((candidate) =>
           `<button type="button" class="asst-choice" style="min-height:48px" ${actionable ? '' : 'disabled'} data-choice-field="${escapeHtml(choice.field)}" data-choice-turn="${turnIndex}" data-choice-value="${escapeHtml(choiceValue(candidate))}">${escapeHtml(choiceText(candidate))}</button>`).join('')}</div>`
       : '';
-    const followUps = followUpsFor(turn);
+    const followUps = !choice && session?.turns?.at(-1) === turn ? followUpsFor(turn) : [];
     return `<div class="asst-turn${isNew ? ' is-new' : ''}">
-      ${turn.createdAt ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
+      ${showTime ? `<time class="asst-time" datetime="${new Date(turn.createdAt).toISOString()}">${formatTime(turn.createdAt)}</time>` : ''}
       <div class="asst-question">${escapeHtml(turn.question || '')}</div>
       <div class="asst-answer">
         ${notes.map((note) => `<p class="asst-note${note.error ? ' is-error' : ''}">${escapeHtml(note.text)}</p>`).join('')}
         ${turn.explanation ? `<div class="asst-note asst-md${state === 'running' ? ' is-streaming' : ''}">${renderMarkdown(turn.explanation)}</div>` : ''}
         ${state === 'failed' && turn.errorDetail ? `<p class="asst-diag">诊断码：${escapeHtml(turn.errorDetail)}</p>` : ''}
-        ${renderTrace(turn.tools)}
+        ${records.map(({card, index}) => renderRecordList(card, turnIndex, index)).join('')}
         ${retryable ? `<div class="asst-choices"><button type="button" class="asst-choice" style="min-height:48px" data-retry-turn="${turnIndex}">再试一次</button></div>` : ''}
         ${choices}
         ${reports.map(renderReport).join('')}
         ${stats.length ? `<div class="asst-stats">
-          <button type="button" class="asst-stats-toggle" data-stats="${escapeHtml(key)}" aria-expanded="false">查看统计 (${stats.length})</button>
+          <button type="button" class="asst-stats-toggle" data-stats="${escapeHtml(key)}" data-label="${evidenceLabel}" aria-expanded="false">${evidenceLabel}</button>
           <div class="asst-stats-body" hidden>${stats.map((item) => renderCard(item.card, turnIndex, item.index)).join('')}</div>
         </div>` : ''}
-        ${followUps.length ? `<div class="asst-follow">${followUps.map((q) =>
-          `<button type="button" data-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join('')}</div>` : ''}
+        ${renderTrace(turn.tools)}
+        ${followUps.length ? `<div class="asst-follow" role="group" aria-label="继续问">${followUps.map(([label, q]) =>
+          `<button type="button" data-q="${escapeHtml(q)}" aria-label="${escapeHtml(q)}">${escapeHtml(label)}</button>`).join('')}</div>` : ''}
       </div>
     </div>`;
   }
@@ -382,24 +393,24 @@ const AssistantScreen = (() => {
     if (turn.state !== 'completed' || (turn.status && turn.status !== 'ok')) return [];
     const card = (turn.cards || [])[0];
     if (!card) return [];
-    const word = card.direction === 'INCOME' || /收入/.test(turn.question || '') ? '收入' : '支出';
-    const top = (card.rows || [])[0]?.name || '';
+    const word = card.direction === 'INCOME' || turn.carry?.direction === 'income' ? '收入' : '支出';
     const scope = scopeLabel(card);
-    let list;
-    if (card.kind === 'breakdown' && top) {
-      list = [`${top}${scope}${word === '收入' ? '收入多少' : '花了多少'}`, `${top}最近半年走势`];
-    } else if (card.kind === 'summary') {
-      list = [`${scope}${word}按分类排行`, `最近半年${word}走势`];
-    } else if (card.kind === 'trend') {
-      list = [`${scope}${word}按分类排行`, `${scope}最大的几笔${word}`];
-    } else if (card.kind === 'compare') {
-      list = [`${scope}${word}按分类排行`, `${scope}最大的几笔${word}`];
-    } else if (card.kind === 'list') {
-      list = [`${scope}${word}按分类排行`, `${scope}哪个商户花得最多`];
+    const ranking = ['按分类看看', `${scope}${word}按分类排行`];
+    const topTwo = ['看最大的两笔', `${scope}金额最大的两笔${word}是哪两笔？`];
+    let options;
+    if (card.kind === 'breakdown' && card.rows?.length) {
+      const group = card.groupBy === 'merchant' ? '那家店' : '那一类';
+      options = [['看看最多的两笔', `${group}最大的两笔呢？`], ranking];
+      if (card.groupBy === 'category') options[1] = ['按商户看看', `${scope}${word}按商户排行`];
+    } else if (card.kind === 'list' && card.presentation === 'inlineRecords' && card.rows?.length) {
+      const period = scope === '上个月' ? '这个月' : '上个月';
+      options = [['看看第一笔', '看看第一笔。'], [`换成${period}`, `换成${period}。`]];
+    } else if (card.kind === 'summary' || card.kind === 'report') {
+      options = [ranking, topTwo];
     } else {
-      list = [`${scope}${word}按分类排行`, `最近半年${word}走势`];
+      options = [ranking, ['看主要商户', `${scope}${word}按商户排行`]];
     }
-    return [...new Set(list)].filter((q) => q !== turn.question).slice(0, 2);
+    return options.filter(([, question]) => question !== turn.question);
   }
 
   function renderReport(card) {
@@ -441,8 +452,37 @@ const AssistantScreen = (() => {
   }
 
   /** 行内「问」按钮：只把这一行交给本机，下一句问句仍由用户发起。 */
-  function pickButton(turn, card, row, name) {
-    return `<button type="button" class="asst-row-pick" data-pick-turn="${turn}" data-pick-card="${card}" data-pick-row="${row}" aria-pressed="false" aria-label="选中 ${escapeHtml(name)} 继续问">问</button>`;
+  function pickButton(turn, card, row, name, label = '问') {
+    return `<button type="button" class="asst-row-pick" data-pick-turn="${turn}" data-pick-card="${card}" data-pick-row="${row}" data-idle-label="${label}" aria-pressed="false" aria-label="选中 ${escapeHtml(name)} 继续问">${label}</button>`;
+  }
+
+  /** 明细卡里的条目和范围来自本机快照。按原行号继续追问或核对原账单。 */
+  function renderRecordList(card, turn, index) {
+    const shortDate = (iso) => {
+      const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+      return parts ? `${Number(parts[2])}月${Number(parts[3])}日` : '';
+    };
+    const filters = (card.filters || []).filter(f => f.label !== '日期' && f.label !== '方向').map(f => f.value).filter(Boolean);
+    const sameYear = card.from?.slice(0, 4) === card.through?.slice(0, 4);
+    const range = card.from === card.through && shortDate(card.from) ? `${card.from.slice(0, 4)}年${shortDate(card.from)}`
+      : sameYear && shortDate(card.from) && shortDate(card.through) ? `${card.from.slice(0, 4)}年${shortDate(card.from)} – ${shortDate(card.through)}` : scopeLabel(card);
+    const rows = card.rows.map((row, i) => {
+      const merchant = row.merchant || '未填写商户';
+      const date = row.occurredAt > 0 ? shortDate(day(row.occurredAt)) : '';
+      const meta = [date, filters.includes(row.category) ? '' : row.category, row.state === 'REVIEW' ? '待确认' : ''].filter(Boolean).join(' · ');
+      const isIncome = row.direction === 'INCOME';
+      const knownAmount = typeof row.amount === 'number' && Number.isFinite(row.amount);
+      const amount = knownAmount ? `${isIncome && row.amount > 0 ? '+' : ''}${money(row.amount)}` : '金额待核实';
+      return `<div class="asst-row asst-record-line">
+        <button type="button" class="asst-row-open" data-open-turn="${turn}" data-open-card="${index}" data-open-row="${i}" aria-label="打开${escapeHtml(merchant)}的原账单，${escapeHtml([date, row.category, amount].filter(Boolean).join('，'))}">
+          ${categoryBadge(row.category || '其他', row.direction)}
+          <span class="asst-record-who"><span class="asst-name">${escapeHtml(merchant)}</span><small>${escapeHtml(meta)}</small></span>
+          <strong class="asst-record-amount${isIncome ? ' is-income' : ''}">${escapeHtml(amount)}</strong>
+        </button>${pickButton(turn, index, i, merchant, '问这笔')}
+      </div>`;
+    }).join('');
+    const caption = [range, ...filters].filter(Boolean).join(' · ');
+    return `<section class="asst-records" aria-label="对应账单"><div class="asst-records-caption">${escapeHtml(caption)}</div>${rows}</section>`;
   }
 
   function renderCard(card, turnIndex, cardIndex) {
@@ -666,7 +706,7 @@ const AssistantScreen = (() => {
     sendButton.hidden = busy;
     stopButton.hidden = !busy;
     sendButton.disabled = setupOpen || busy;
-    input.placeholder = allowed ? '问一句…' : '请先在助手设置中确认发送范围';
+    input.placeholder = !allowed ? '请先确认发送范围' : pendingPick ? '想接着问什么？' : '想聊哪笔开销？';
     // 展开设置时整页可滚动，避免长地址或说明被裁掉。
     el('assistant').classList.toggle('setup-open', setupOpen);
   }
@@ -680,7 +720,9 @@ const AssistantScreen = (() => {
       toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.id = 'asst-settings';
-      toggle.textContent = '设置';
+      toggle.innerHTML = '<i aria-hidden="true" class="fa-solid fa-sliders"></i>';
+      toggle.setAttribute('aria-label', '助手设置');
+      toggle.title = '助手设置';
       toggle.setAttribute('aria-controls', 'asst-setup');
       el('asst-history-open').before(toggle);
       toggle.onclick = () => {
@@ -923,7 +965,9 @@ const AssistantScreen = (() => {
     }
     pendingPick = { turn, card, row };
     markPick();
-    notify('已选中，下一句会按它继续问');
+    drawComposer();
+    el('asst-question').focus({preventScroll: true});
+    notify('已选中，可以接着问');
   }
 
   /** 按原始卡下标标出选中行，避免过滤或重排后标记到别的行。 */
@@ -932,7 +976,7 @@ const AssistantScreen = (() => {
       const selected = !!pendingPick && Number(button.dataset.pickTurn) === pendingPick.turn &&
         Number(button.dataset.pickCard) === pendingPick.card && Number(button.dataset.pickRow) === pendingPick.row;
       button.setAttribute('aria-pressed', String(selected));
-      button.textContent = selected ? '已选' : '问';
+      button.textContent = selected ? '已选' : button.dataset.idleLabel;
       button.closest('.asst-row')?.classList.toggle('is-picked', selected);
     });
   }

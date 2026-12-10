@@ -696,22 +696,19 @@
       <h1 id="asst-title">
        账本助手
       </h1>
-      <div class="subtitle">
-       用一句话查账，结果在本地展示
-      </div>
      </div>
      <div class="asst-header-actions">
-      <button type="button" id="asst-history-open" aria-label="查看对话列表">历史</button>
-      <button type="button" id="asst-new" aria-label="新建对话">新建</button>
+      <button type="button" id="asst-history-open" aria-label="查看对话列表" title="历史对话"><i aria-hidden="true" class="fa-solid fa-clock-rotate-left"></i></button>
+      <button type="button" id="asst-new" aria-label="新建对话" title="新建对话"><i aria-hidden="true" class="fa-solid fa-pen-to-square"></i></button>
      </div>
     </header>
     <div class="asst-setup" id="asst-setup" hidden></div>
     <div class="asst-log" id="asst-log"></div>
     <div class="asst-commands" id="asst-commands" hidden></div>
     <div class="asst-composer" id="asst-composer">
-     <textarea id="asst-question" rows="1" placeholder="问一句…"></textarea>
-     <button type="button" class="primary" id="asst-send">发送</button>
-     <button type="button" id="asst-stop" hidden>停止</button>
+     <textarea id="asst-question" rows="1" aria-label="给账本助手发消息" placeholder="想聊哪笔开销？"></textarea>
+     <button type="button" class="primary" id="asst-send" aria-label="发送" title="发送"><i aria-hidden="true" class="fa-solid fa-arrow-up"></i></button>
+     <button type="button" id="asst-stop" aria-label="停止回答" title="停止回答" hidden><i aria-hidden="true" class="fa-solid fa-stop"></i></button>
     </div>
    </section>
    <!-- 对话历史放抽屉里，页面上只留当前会话，避免会话一多就横向挤成一条。 -->

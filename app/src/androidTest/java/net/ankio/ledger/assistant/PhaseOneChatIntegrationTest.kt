@@ -146,34 +146,45 @@ class PhaseOneChatIntegrationTest {
             assertTrue(last.optString("explanation").contains("时期"))
             assertEquals("不客气。", ask("谢谢").getString("explanation"))
             assertEquals(remoteCount, requests.size)
-            if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") == "true") {
-                ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
-                    val web = net.ankio.ledger.WebUiProbe(scenario)
-                    web.ready()
-                    web.run("go('assistant')")
-                    web.await("document.querySelectorAll('.asst-turn').length >= 4")
-                    android.os.SystemClock.sleep(650)
-                    web.run("document.querySelectorAll('.asst-turn')[2].scrollIntoView({block:'start',behavior:'instant'})")
-                    web.await("Array.from(document.querySelectorAll('.asst-turn')).every(t=>Number(getComputedStyle(t).opacity)>.95)")
-                    web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
-                    web.await("window.phaseOnePaint")
-                    val copied = java.util.concurrent.CountDownLatch(1)
-                    var status = -1
-                    lateinit var bitmap: android.graphics.Bitmap
-                    scenario.onActivity { activity ->
-                        val view = activity.window.decorView
-                        bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
-                        android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
-                            android.os.Handler(android.os.Looper.getMainLooper()))
-                    }
-                    try {
-                        assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
-                        assertEquals(android.view.PixelCopy.SUCCESS, status)
-                        java.io.File(app.getExternalFilesDir(null), "phase-one-chat.png").outputStream().use {
-                            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
-                        }
-                    } finally { bitmap.recycle() }
+            ActivityScenario.launch(net.ankio.ledger.ui.MainActivity::class.java).use { scenario ->
+                val web = net.ankio.ledger.WebUiProbe(scenario)
+                web.ready()
+                web.run("go('assistant')")
+                web.await("document.querySelectorAll('.asst-turn').length >= 4")
+                val drill = "document.querySelectorAll('.asst-turn')[2]"
+                val rows = "$drill.querySelectorAll('.asst-records .asst-row-open')"
+                assertEquals("2", web.value("$rows.length"))
+                assertEquals("¥90.00", web.text("$rows[0].querySelector('.asst-record-amount').textContent"))
+                assertEquals("¥80.00", web.text("$rows[1].querySelector('.asst-record-amount').textContent"))
+                assertEquals("true", web.value("$rows[0].offsetHeight>=48 && !$drill.querySelector('[data-stats]')"))
+                assertFalse(web.text("$drill.querySelector('.asst-md').textContent").contains("合成茶馆"))
+                val theme = web.text("document.documentElement.dataset.theme || 'light'")
+                web.run("document.documentElement.dataset.theme='dark'")
+                assertEquals("深色分类图标不能遮住商户", "true", web.value("$rows[0].querySelector('.category-icon').getBoundingClientRect().right <= $rows[0].querySelector('.asst-name').getBoundingClientRect().left"))
+                assertEquals("深色发送按钮应沿用同一触点宽度", "48", web.value("document.getElementById('asst-send').offsetWidth"))
+                if (InstrumentationRegistry.getArguments().getString("darkChat") != "true") web.run("document.documentElement.dataset.theme=${JSONObject.quote(theme)}")
+                if (InstrumentationRegistry.getArguments().getString("phaseOneScreenshot") != "true") return@use
+                android.os.SystemClock.sleep(650)
+                web.run("document.querySelectorAll('.asst-turn')[2].scrollIntoView({block:'start',behavior:'instant'})")
+                web.await("Array.from(document.querySelectorAll('.asst-turn')).every(t=>Number(getComputedStyle(t).opacity)>.95)")
+                web.run("window.phaseOnePaint=false;requestAnimationFrame(()=>requestAnimationFrame(()=>window.phaseOnePaint=true))")
+                web.await("window.phaseOnePaint")
+                val copied = java.util.concurrent.CountDownLatch(1)
+                var status = -1
+                lateinit var bitmap: android.graphics.Bitmap
+                scenario.onActivity { activity ->
+                    val view = activity.window.decorView
+                    bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                    android.view.PixelCopy.request(activity.window, bitmap, { result -> status = result; copied.countDown() },
+                        android.os.Handler(android.os.Looper.getMainLooper()))
                 }
+                try {
+                    assertTrue(copied.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(android.view.PixelCopy.SUCCESS, status)
+                    java.io.File(app.getExternalFilesDir(null), "phase-one-chat.png").outputStream().use {
+                        assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally { bitmap.recycle() }
             }
             val later = requests.drop(1).joinToString()
             assertFalse(later.contains(greeting))

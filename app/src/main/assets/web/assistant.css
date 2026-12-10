@@ -13,14 +13,14 @@
 .screen-assistant .v21-header,.screen-assistant .asst-setup{flex-shrink:0}
 /* 聊天页的标题是导航不是主视觉：压到一行，把空间让给对话。 */
 .screen-assistant .v21-header{padding:0 0 2px;min-height:0}
-.screen-assistant .v21-header h1{font-size:21px;font-weight:700;letter-spacing:0;margin:0 0 1px}
-.screen-assistant .v21-header .subtitle{font-size:12.5px;color:#9aa1ab;letter-spacing:0;line-height:1.5}
+.screen-assistant .v21-header h1{font-size:18px;font-weight:650;letter-spacing:0;margin:0;line-height:1.3}
 
 /* 顶部操作：文字按钮，不抢标题。 */
 .screen-assistant .v21-header>div:first-child{min-width:0}
 .screen-assistant .v21-header h1{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.asst-header-actions{display:flex;flex:none;gap:2px;align-items:center}
-.asst-header-actions button{padding:8px 7px;white-space:nowrap;border-radius:8px;color:#5b6472;font-size:14px;font-weight:500}
+.asst-header-actions{display:flex;flex:none;align-items:center}
+.screen-assistant .asst-header-actions button{display:grid;place-items:center;width:48px;height:48px;padding:0;border-radius:12px;color:#52625d;font-size:16px}
+.screen-assistant .asst-header-actions button[hidden]{display:none}
 .asst-header-actions button:active{background:#5b647214}
 
 /* 设置面板：一张纸，不嵌套卡片。 */
@@ -92,12 +92,16 @@
 /* 对话区：助手回复不套气泡，直接用文本和卡片。 */
 /* 只有这里滚动：flex:1 撑满剩余高度，min-height:0 是让它在 flex 列里真正可滚的关键。 */
 .asst-log{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:22px;padding:4px 0 10px}
-/* 空态居中，建议问句做成浅底 chip，和对话里的会话条同一语言。 */
-.asst-empty{display:flex;flex-direction:column;gap:9px;margin:auto 0;align-items:center;padding:12px 0}
-.asst-empty p{margin:0 0 5px;font-size:13px;color:#9aa1ab}
-.asst-empty button{padding:9px 17px;border-radius:18px;background:#f2f4f6;color:#3f4650;
-  font-size:13.5px;text-align:center}
-.asst-empty button:active{background:#e6e9ec}
+/* 起点只展示确实能问的问题；窄屏与大字号下允许每行自然增高。 */
+.asst-empty{display:grid;gap:16px;align-content:center;align-self:stretch;margin:auto 0;padding:18px 4px 30px}
+.asst-welcome-mark{display:grid;place-items:center;width:44px;height:44px;border-radius:15px;background:#e1f1e9;color:#16755c;font-size:21px}
+.asst-empty p{margin:0 0 6px;font-size:22px;line-height:1.4;font-weight:650;color:#263c33}
+.asst-starters{display:grid;border-block:1px solid #dfe8e3}
+.asst-starters button{display:grid;grid-template-columns:22px 1fr 12px;align-items:center;gap:12px;min-height:52px;padding:8px 4px;border:0;border-radius:0;background:transparent;color:#34483e;font:inherit;font-size:14px;text-align:start}
+.asst-starters button+button{border-top:1px solid #e7ece9}
+.asst-starters i:first-child{color:#4c806a;text-align:center}
+.asst-starters i:last-child{font-size:10px;color:#6b7a71}
+.asst-starters button:active{background:#edf5ef}
 
 .asst-turn{display:flex;flex-direction:column;gap:10px}
 /* 只有新出现的一轮做一次极短入场；轮询重建的旧轮次不加，避免闪烁。 */
@@ -147,7 +151,7 @@
 
 /* 统计卡默认收起：只有入口按钮可见，展开后才出现卡片，避免问「吃了什么」也弹统计。 */
 .asst-stats{display:flex;flex-direction:column;gap:8px}
-.asst-stats-toggle{align-self:flex-start;padding:6px 12px;border:0;border-radius:14px;
+.asst-stats-toggle{align-self:flex-start;min-height:48px;padding:6px 12px;border:0;border-radius:12px;
   background:#f2f4f6;color:#16866c;font-size:12.5px;font-weight:500}
 .asst-stats-toggle:active{background:#e6e9ec}
 .asst-stats-body{display:flex;flex-direction:column;gap:9px}
@@ -211,11 +215,29 @@
   font-size:13px;font-weight:500}
 .asst-detail:active{background:#f2f4f6}
 
-/* 建议追问：比澄清候选更弱，不抢正文；点一下就在当前会话里继续问。 */
-.asst-follow{display:flex;flex-wrap:wrap;gap:8px;margin-top:2px}
-.asst-follow button{padding:6px 12px;border:0;border-radius:14px;background:#f2f4f6;
-  color:#3f4650;font-size:12.5px;font-weight:500}
-.asst-follow button:active{background:#e6e9ec}
+/* 明细是回答本身。商户/日期与金额分两列，原账单与追问为相邻的独立触点。 */
+.asst-records{--record-border:#dbe7df;--record-bg:#f3f7f3;--record-text:#283c32;--record-sub:#52695b;--record-income:#136d55;
+  width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--record-border);border-radius:16px;padding:0 12px;background:var(--record-bg)}
+.asst-records-caption{padding:11px 0 8px;color:var(--record-sub);font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.asst-records .asst-record-line{display:grid;grid-template-columns:minmax(0,1fr) 48px;gap:2px;padding:3px 0;border-top:1px solid var(--record-border);align-items:center}
+.asst-records .asst-row-open{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:8px;text-align:start;min-width:0;min-height:50px;padding:3px 0;border:0;background:transparent;color:var(--record-text);font:inherit;white-space:normal}
+.asst-records .category-icon{width:28px;height:28px}
+.asst-record-who{display:grid;min-width:0;gap:3px}
+.asst-record-who .asst-name{color:var(--record-text);font-weight:560;font-size:14px;line-height:1.35}
+.asst-record-who small{color:var(--record-sub);font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+.asst-record-amount{color:var(--record-text);font-size:16px;line-height:1.3;max-width:11ch;overflow-wrap:anywhere;font-weight:650;font-variant-numeric:tabular-nums}
+.asst-record-amount.is-income{color:var(--record-income)}
+.asst-records .asst-row-pick{min-height:48px;min-width:48px;padding:0;color:var(--record-income);background:transparent}
+.asst-records .asst-row-pick[aria-pressed=true]{background:var(--record-income);color:var(--record-bg)}
+.asst-records .is-picked{background:var(--record-border)}
+.asst-records button:focus-visible,.asst-starters button:focus-visible,.asst-follow button:focus-visible{outline:2px solid var(--green);outline-offset:-2px}
+@media(max-width:350px){.asst-records .asst-row-open{grid-template-columns:minmax(0,1fr) auto}.asst-records .category-icon{display:none}}
+
+/* 只在最近一条回答下显示追问，屏幕上用短句，提交时携带原问题的完整时间范围。 */
+.asst-follow{display:flex;flex-wrap:wrap;gap:4px 10px}
+.asst-follow button{min-height:48px;padding:6px 4px;border:0;border-radius:6px;background:transparent;color:#196d56;font-size:13px;text-align:start}
+.asst-follow button::after{content:'›';margin-left:6px}
+.asst-follow button:active{background:#e6f3ec}
 
 /* 趋势行：标签 + 归一化横条 + 金额 + 笔数。 */
 .asst-row.asst-trend{grid-template-columns:minmax(56px,auto) 1fr auto auto}
@@ -247,17 +269,15 @@
 
 /* 输入区：单行输入 + 实心按钮，和入口按钮同一语言。 */
 /* 固定在 flex 列尾部，不再靠 sticky 悬空。 */
-.asst-composer{flex:0 0 auto;display:flex;gap:8px;align-items:flex-end;padding:8px 0 0}
-.asst-composer textarea{flex:1 1 auto;min-width:0;resize:none;max-height:112px;padding:13px 16px;border-radius:23px;
-  border:1px solid #e6e8eb;background:#fff;font-size:15px;line-height:1.45;color:#15181d;
-  box-shadow:0 2px 10px #15181d08}
-.asst-composer textarea:focus{outline:none;border-color:#16866c;box-shadow:0 0 0 3px #16866c1a}
-.asst-composer textarea:disabled{background:#f2f4f6;color:#9aa1ab}
-.asst-composer .primary{flex:0 0 auto;padding:13px 18px;border-radius:23px;border:1px solid transparent;background:#16866c;color:#fff;
-  font-size:14.5px;font-weight:600}
-.asst-composer .primary:disabled{background:#c9d2cf;color:#fff}
-.asst-composer button:not(.primary){flex:0 0 auto;padding:13px 18px;border-radius:23px;border:1px solid #e6e8eb;
-  background:#fff;color:#a34a3a;font-weight:600}
+.asst-composer{flex:0 0 auto;display:flex;gap:4px;align-items:flex-end;padding:3px;border:1px solid #d7e2db;border-radius:28px;background:#fff}
+.asst-composer:focus-within{border-color:#438b71}
+.asst-composer textarea{flex:1 1 auto;min-width:0;min-height:48px;box-sizing:border-box;resize:none;max-height:112px;padding:13px 0 10px 12px;border:0;border-radius:22px;background:transparent;font:inherit;font-size:15px;line-height:1.5;color:#24392e;box-shadow:none}
+.asst-composer textarea:focus{outline:none}
+.asst-composer textarea:disabled{color:#68786e}
+.asst-composer button{flex:none;width:48px;height:48px;padding:0;border:0;border-radius:50%;font-size:16px}
+.asst-composer .primary{background:#18795c;color:#fff}
+.asst-composer .primary:disabled{background:#d9e5df;color:#4a6254}
+.asst-composer button:not(.primary){background:#edf2ef;color:#5b4842}
 
 /* 工具轨迹：让回答的过程可见，但不展示参数与结果内容。 */
 .asst-trace{margin-top:10px;font-size:12px;color:#8a94a6}

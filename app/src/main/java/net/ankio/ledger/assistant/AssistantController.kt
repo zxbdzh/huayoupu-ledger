@@ -127,7 +127,8 @@ class AssistantController(private val app: LedgerApp) {
             (currentSelection?.has("comparison") == true || currentSelection?.has("estimate") == true)) {
             lastTurn(session)?.let(::clarificationQuestion).orEmpty()
         } else text
-        val picked = currentSelection?.optJSONObject("reference") ?: pickedRow?.takeIf { it.first == sessionId }?.second
+        // 卡片自己的追问自带范围。另选的一行只交给用户接下来亲手输入的问题。
+        val picked = currentSelection?.optJSONObject("reference") ?: pickedRow?.takeIf { !generated && it.first == sessionId }?.second
         pickedRow = null
         // 点选、按钮生成的句子和重跑旧问均不能获得「本轮手输原话」权限。
         val raw = text.takeIf { !generated && currentSelection == null && queryQuestion == text }

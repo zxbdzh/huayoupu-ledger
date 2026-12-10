@@ -164,9 +164,11 @@ class AssistantSourceUiTest {
                 web.await("!document.querySelector('.asst-stats-body').hidden")
                 val pick = "document.querySelectorAll('.asst-stats-body .asst-row-pick')"
                 assertEquals("排行卡与明细卡各一行可选", "2", web.value("$pick.length"))
-                // 追问问句使用卡片真实范围，不能一律写「这个月」。
-                val follow = web.text("document.querySelector('.asst-follow').textContent")
-                assertTrue(follow, follow.contains("2024年3月") && !follow.contains("这个月"))
+                // 屏幕使用短按钮。生成的问题仍带原卡的范围，或明确指向当轮的排行。
+                val follow = "document.querySelectorAll('.asst-follow [data-q]')"
+                assertEquals("看看最多的两笔", web.text("$follow[0].textContent"))
+                assertEquals("那一类最大的两笔呢？", web.text("$follow[0].dataset.q"))
+                assertEquals("2024年3月支出按商户排行", web.text("$follow[1].dataset.q"))
                 assertTrue(web.value("$pick[0].getAttribute('aria-label')").contains("餐饮"))
                 web.run("$pick[0].click()")
                 web.await("$pick[0].getAttribute('aria-pressed')==='true'")

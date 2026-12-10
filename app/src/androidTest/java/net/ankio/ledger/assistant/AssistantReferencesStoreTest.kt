@@ -117,6 +117,8 @@ class AssistantReferencesStoreTest {
         assertEquals(8000L, rows.getJSONObject(1).getLong("amount"))
         assertEquals("2026-11-30", drill.getJSONArray("cards").getJSONObject(0).getString("from"))
         assertEquals("2026-12-06", drill.getJSONArray("cards").getJSONObject(0).getString("through"))
+        // 真实查询的行带账单标识，短正文卡直接标内联明细。
+        assertEquals("inlineRecords", drill.getJSONArray("cards").getJSONObject(0).getString("presentation"))
         // 卡片行落盘后可以直接点开核对。
         val second = session(
             turn("上周哪一类花得最多？", ranking),

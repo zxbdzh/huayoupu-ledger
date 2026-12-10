@@ -3,6 +3,7 @@ package net.ankio.ledger.assistant
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -46,6 +47,14 @@ class AssistantReferencesTest {
         category: String = "餐饮",
     ): JSONObject = JSONObject().put("id", id).put("uid", uid).put("merchant", merchant)
         .put("category", category).put("note", "").put("amount", amount)
+        .put("direction", "EXPENSE")
+        .put("occurredAt", LocalDate.parse(day).toEpochDay() * 86_400_000L)
+        .put("state", "POSTED")
+
+    /** 没有填写金额的账单：行有效，但金额只能说明「待核实」。 */
+    private fun unknownRow(uid: String, id: Long, merchant: String, day: String): JSONObject = JSONObject()
+        .put("id", id).put("uid", uid).put("merchant", merchant)
+        .put("category", "餐饮").put("note", "").put("amount", JSONObject.NULL)
         .put("direction", "EXPENSE")
         .put("occurredAt", LocalDate.parse(day).toEpochDay() * 86_400_000L)
         .put("state", "POSTED")
@@ -136,6 +145,9 @@ class AssistantReferencesTest {
         assertEquals(2, drill.getJSONObject("carry").getInt("limit"))
         assertEquals("amount", drill.getJSONObject("carry").getString("sort"))
         assertEquals("餐饮", drill.getJSONObject("carry").getString("category"))
+        // 正文是短结论：不给逐笔金额和 ISO 日期，明细由界面把账单行直接排出。
+        assertEquals("「餐饮」里，这两笔花得最多。", drill.getString("explanation"))
+        assertEquals("inlineRecords", drill.getJSONArray("cards").getJSONObject(0).getString("presentation"))
 
         // 第三问：只换范围，分类、方向、sort/limit 都保持。
         val second = session(
@@ -152,8 +164,9 @@ class AssistantReferencesTest {
         assertEquals("expense", reader.calls[1].getString("direction"))
         assertEquals("amount", reader.calls[1].getString("sort"))
         assertEquals(2, reader.calls[1].getInt("limit"))
-        // 回答回显新范围。
-        assertTrue(swapped.getString("explanation").contains("2026-11-01"))
+        // 正文只给结论，日期范围在明细块和 carry 里，不再拼进正文。
+        assertEquals("上个月「餐饮」里花得最多的是这两笔。", swapped.getString("explanation"))
+        assertEquals("inlineRecords", swapped.getJSONArray("cards").getJSONObject(0).getString("presentation"))
         assertEquals("2026-11-01", swapped.getJSONObject("carry").getString("from"))
     }
 
@@ -366,5 +379,50 @@ class AssistantReferencesTest {
         assertEquals(2, choice.getJSONArray("candidates").length())
         assertEquals(1, choice.getJSONArray("refs").getJSONObject(1).getInt("card"))
         assertEquals(1, choice.getJSONArray("refs").getJSONObject(1).getInt("row"))
+    }
+
+    /** 未填金额和真实的 0 元都不能被说成「花得最少」，也不能把样本当成分类总额。 */
+    @Test
+    fun unknownAndZeroAmountsAreReportedAsIs() {
+        val rows = listOf(unknownRow("u11", 11, "合成餐馆", "2026-12-02"), row("u12", 12, "合成商店", 0, "2026-12-03"))
+        val reader = FakeReader { ok(listCard(it.getString("from"), it.getString("through"), rows, it.optString("sort"))) }
+        val result = AssistantReferences.run(reader, session(turn("上周哪一类花得最多？", weekRanking)), "那一类最大的两笔呢？")
+        assertNotNull(result)
+        assertEquals("ok", result!!.getString("status"))
+        val text = result.getString("explanation")
+        assertTrue(text, text.contains("0 元") && text.contains("待核实"))
+        assertFalse(text, text.contains("最多") || text.contains("合计") || text.contains("总额"))
+        assertFalse(text, text.contains("2026-12-02"))
+        // 行本身仍有效，界面照常排出账单行。
+        assertEquals("inlineRecords", result.getJSONArray("cards").getJSONObject(0).getString("presentation"))
+    }
+
+    /** 旧格式的行没有账单标识，短正文照旧，但不打内联标记，避免点不出原账单。 */
+    @Test
+    fun rowsWithoutIdentityAreNotMarkedInline() {
+        val legacy = JSONObject().put("id", 0L).put("merchant", "旧账单").put("category", "餐饮")
+            .put("note", "").put("amount", 100L).put("direction", "EXPENSE")
+            .put("occurredAt", 0L).put("state", "POSTED")
+        val reader = FakeReader { ok(listCard(it.getString("from"), it.getString("through"), listOf(legacy), it.optString("sort"))) }
+        val result = AssistantReferences.run(reader, session(turn("上周哪一类花得最多？", weekRanking)), "那一类最大的两笔呢？")
+        assertNotNull(result)
+        assertEquals("ok", result!!.getString("status"))
+        assertFalse(result.getJSONArray("cards").getJSONObject(0).has("presentation"))
+    }
+
+    /** 原账单有变时正文保留变更提示，卡片仍是内联明细。 */
+    @Test
+    fun changedOriginalKeepsTheChangeNotice() {
+        val shown = row("u1", 7, "合成餐馆", 12000, "2026-12-02")
+        val current = JSONObject(shown.toString()).put("amount", 9900L)
+        val reader = FakeReader(mapOf("u1" to current)) { ok(listCard("2026-11-30", "2026-12-06", listOf(shown))) }
+        val target = session(turn("上周明细", listCard("2026-11-30", "2026-12-06", listOf(shown))))
+        val result = AssistantReferences.run(reader, target, "第一笔呢")
+        assertNotNull(result)
+        assertEquals("ok", result!!.getString("status"))
+        val text = result.getString("explanation")
+        assertTrue(text, text.contains("原账单金额已变更"))
+        assertTrue(text, text.contains("12月2日"))
+        assertEquals("inlineRecords", result.getJSONArray("cards").getJSONObject(0).getString("presentation"))
     }
 }

@@ -240,9 +240,10 @@ object AssistantReferences {
             .put("from", listCard.optString("from")).put("through", listCard.optString("through"))
             .put("sort", sort).put("limit", limit).put("referenceKind", "list")
         if (groupBy == "category") carry.put("category", name) else carry.put("merchant", name)
+        val explanation = explain(listCard, carry)
         return JSONObject().put("status", "ok")
-            .put("explanation", explain(listCard, carry))
-            .put("cards", JSONArray().put(listCard))
+            .put("explanation", explanation)
+            .put("cards", JSONArray().put(inlineRecords(listCard, explanation)))
             .put("carry", carry)
     }
 
@@ -316,9 +317,11 @@ object AssistantReferences {
         val boundary = if (changes.isEmpty()) "" else changes.joinToString("；") + "。"
         val name = current.optString("merchant").ifBlank { "未填写商户" }
         val amount = if (current.isNull("amount")) "金额待核实" else "¥${money(current.optLong("amount"))}"
+        // 变动提示必须留在正文里：界面只重画账单行，不会替用户比对当时和现在的值。
+        val explanation = "$boundary${day(current.optLong("occurredAt"))} $name $amount，已按原账单核对。"
         return JSONObject().put("status", "ok")
-            .put("explanation", "$boundary${day(current.optLong("occurredAt"))} $name $amount，已按原账单核对。")
-            .put("cards", JSONArray().put(recordCard(current)))
+            .put("explanation", explanation)
+            .put("cards", JSONArray().put(inlineRecords(recordCard(current), explanation)))
             .put("carry", recordCarry(current))
     }
 
@@ -371,9 +374,11 @@ object AssistantReferences {
         val next = JSONObject(carry.toString())
             .put("from", card.optString("from")).put("through", card.optString("through"))
             .put("sort", sort).put("limit", limit)
+        val periodText = PERIODS.entries.first { it.value == period }.key
+        val explanation = explain(card, next, periodText)
         return JSONObject().put("status", "ok")
-            .put("explanation", explain(card, next))
-            .put("cards", JSONArray().put(card))
+            .put("explanation", explanation)
+            .put("cards", JSONArray().put(inlineRecords(card, explanation)))
             .put("carry", next)
     }
 
@@ -535,26 +540,71 @@ object AssistantReferences {
             .put("sort", "latest").put("limit", 1).put("referenceKind", "record")
     }
 
-    /** 正文只描述本机实际查到的行；日期、金额和商户都不外发。 */
-    private fun explain(card: JSONObject, carry: JSONObject): String {
+    /**
+     * 正文只给一句结论；逐笔金额、商户和日期由界面把账单行直接排出来，日期范围在明细块里。
+     * 这里仍只写本机查到的行（不合计、不再外发）：正文进会话文件，卡片才进页面。
+     */
+    private fun explain(card: JSONObject, carry: JSONObject, newPeriod: String = ""): String {
         val rows = card.optJSONArray("rows") ?: JSONArray()
-        val direction = when (carry.optString("direction").lowercase()) {
-            "income" -> "收入"
-            "expense" -> "支出"
+        val listed = rows.length()
+        if (listed == 0) return "这段时间没有符合条件的账单。"
+        // 方向优先取快照里生效的筛选，旧卡没有 carry.direction 时退回卡片自身的收支方向。
+        val direction = carry.optString("direction").ifBlank { card.optString("direction") }.lowercase()
+        // 名称只取快照里展示过的分类末级或商户名，不新造说法。
+        val scope = when {
+            carry.optString("category").isNotBlank() -> "「${carry.getString("category").substringAfterLast('/')}」里，"
+            carry.optString("merchant").isNotBlank() -> "在「${carry.getString("merchant")}」，"
             else -> ""
         }
-        val category = carry.optString("category").takeIf { it.isNotBlank() }
-            ?.let { "「${it.substringAfterLast('/')}」" }.orEmpty()
-        val merchant = carry.optString("merchant").takeIf { it.isNotBlank() }?.let { "「$it」" }.orEmpty()
-        val sort = if (card.optString("sort") == "amount") "金额最大" else "最近"
-        val head = "${card.optString("from")} 至 ${card.optString("through")}，$category$merchant$direction$sort 的 ${rows.length()} 笔："
-        val items = (0 until rows.length()).joinToString("、") { index ->
-            val row = rows.optJSONObject(index) ?: return@joinToString ""
-            val name = row.optString("merchant").ifBlank { "未填写商户" }
-            val amount = if (row.isNull("amount")) "金额待核实" else "¥${money(row.optLong("amount"))}"
-            "$name $amount（${day(row.optLong("occurredAt"))}）"
+        val count = when (listed) {
+            1 -> "这一笔"
+            2 -> "这两笔"
+            else -> "这几笔"
         }
-        return head + items + "。"
+        // 未填写金额与真实的 0 元分开算：两者都不能当作「花得最少」。
+        val amounts = (0 until listed).map { rows.getJSONObject(it).opt("amount") as? Number }
+        val known = amounts.mapNotNull { it?.toLong() }
+        // 收支方向必须说清楚：收入说「进账」，支出说「花」，两者都查时只说金额。
+        val rank = when (direction) {
+            "income" -> "进账最多"
+            "expense" -> "花得最多"
+            else -> "金额最多"
+        }
+        val asked = carry.optInt("limit", listed)
+        val lead = when {
+            known.isEmpty() -> "${scope}${count}金额还没填上"
+            known.all { it == 0L } -> "${scope}${if (listed == known.size) count else "填了金额的账单"}记成了 0 元"
+            listed == 1 && asked > 1 -> "${scope}只查到这一笔"
+            card.optString("sort") != "amount" -> "${scope}最近的是$count"
+            newPeriod.isNotEmpty() -> "${newPeriod}${scope.removeSuffix("，")}${rank}的是$count"
+            else -> "${scope}${count}$rank"
+        }
+        val refunded = carry.optString("refund") == "any" || (0 until listed).any { rows.getJSONObject(it).has("refunded") }
+        val notes = buildList {
+            // 少于要看的条数时点明样本，避免把这几笔当完整范围。
+            if (listed > 1 && asked > listed) add("只查到 $listed 笔")
+            val unknown = listed - known.size
+            if (unknown > 0 && known.isNotEmpty()) add("其中 $unknown 笔金额待核实")
+            if (refunded) add("含退款账单")
+        }
+        return lead + if (notes.isEmpty()) "。" else "（${notes.joinToString("，")}）。"
+    }
+
+    /**
+     * 短正文的明细卡带上固定的本机展示标记，页面据此把账单行直接排出来；
+     * 旧卡片和行标识不全的卡片保持原样，仍按整卡展示、点开再核对。
+     */
+    private fun inlineRecords(card: JSONObject, explanation: String): JSONObject {
+        val rows = card.optJSONArray("rows") ?: return card
+        val usable = rows.length() in 1..MAX_LIMIT && (0 until rows.length()).all { index ->
+            val row = rows.optJSONObject(index) ?: return@all false
+            row.optLong("id", 0L) > 0L && !row.isNull("uid") && row.optString("uid").isNotBlank()
+        }
+        // 只给单行短说明打标；长正文由整卡承载，避免界面里出现两段重复说明。
+        if (usable && explanation.isNotBlank() && explanation.length <= SHORT_EXPLANATION_MAX &&
+            '\n' !in explanation
+        ) card.put("presentation", "inlineRecords")
+        return card
     }
 
     /** 分转元，仅用于本机正文。 */
@@ -575,6 +625,8 @@ object AssistantReferences {
     private const val DEFAULT_MERCHANT_LIMIT = 5
     // 「那一类」没说要几笔时仍按金额取前几笔。
     private const val DEFAULT_GROUP_LIMIT = 5
+    // 内联明细卡要求正文是短结论，超过这个长度就仍按整卡展示。
+    private const val SHORT_EXPLANATION_MAX = 80
 
     private val STATUSES = setOf("ok", "no_match", "invalid_filter", "needs_clarification", "unsupported", "unavailable")
 

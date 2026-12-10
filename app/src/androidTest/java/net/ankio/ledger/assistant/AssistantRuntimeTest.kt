@@ -674,8 +674,11 @@ class AssistantRuntimeTest {
         // 第一次请求：只有用户问句与工具声明。
         val first = transport.requests[0].toString()
         assertTrue("first=$first", first.contains("这个月花了多少"))
-        // 人设放在 config.systemInstruction，出站时必须补成 system 消息，否则模型没有规则可用。
-        assertTrue("first=$first", first.contains("你是花有谱记账应用的查账助手"))
+        // 核实实际出站的角色、口吻和只读规则，而不是匹配用户问题里的同名词。
+        val system = transport.requests.first().getJSONArray("messages").getJSONObject(0)
+        assertEquals("system", system.getString("role"))
+        assertTrue(system.getString("content").contains("花有谱的只读记账搭子"))
+        assertTrue(system.getString("content").contains("不能新增、修改或删除账单"))
         assertFalse("first=$first", first.contains("秘密商户"))
         assertFalse("first=$first", first.contains("私密备注"))
         assertFalse("first=$first", first.contains("123456"))

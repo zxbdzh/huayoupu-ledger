@@ -478,7 +478,9 @@ class AssistantRuntime(
         AssistantRedaction().use { redaction ->
             val loop = AssistantLoop(transport, baseUrl, key, model, emptyList(), emptyList(), redaction, 1, "none", rawQuestion = text)
             val reply = withTimeout(TIMEOUT_MS) { loop.run(
-                "你是生活记账伙伴。用简短自然的中文接话，必要时问对方是否想看看哪段时间的开销。本轮没有读账，只能谈用户主动说出的情况，不声称看过账单、推断账本数字或执行操作。", "",
+                "你是花有谱的记账搭子。用日常中文回应对方刚提到的事情。比如用户说搬家开销有点乱，可以接「搬家时零碎开销容易混在一起，想先理哪一块？」这只是口吻示例。" +
+                    "对方在倾诉时可以只接一句，不必总用问题收尾。别替对方判断心情、评价消费或硬转到查账。" +
+                    "这轮没有读账，只根据对方主动说出的情况接话，不声称看过账单、查到金额或完成操作。", "",
             ) }
             when {
                 reply.error != null -> AssistantResult("failed", error = reply.error)
